@@ -21,21 +21,28 @@ export const Badge = styled('span')({ display: 'inline-flex', gap: 6, alignItems
 export const Status = styled('div')<{ $error?: boolean }>(({ $error }) => ({ margin: '16px 0', padding: '12px 16px', background: $error ? 'var(--removed)' : 'var(--tint)', color: $error ? 'var(--danger)' : 'var(--text)', borderRadius: 8, lineHeight: 1.5, overflowWrap: 'anywhere' }));
 export const Muted = styled('p')({ color: 'var(--muted)' });
 export const Overlay = styled('div')({ position: 'fixed', inset: 0, background: '#00000070', zIndex: 20, display: 'grid', placeItems: 'center', padding: 24 });
+function dialogControls(dialog: HTMLElement | null): HTMLElement[] {
+  return [...(dialog?.querySelectorAll<HTMLElement>('button, input, textarea, select, summary, [tabindex="0"]') ?? [])]
+    .filter(element => element.tabIndex >= 0 && !element.matches(':disabled') && element.checkVisibility({ visibilityProperty: true }));
+}
 function DialogFrame({ children, onClose, locked, ...props }: HTMLAttributes<HTMLElement> & { onClose?: () => void; locked?: boolean }): React.JSX.Element {
   const ref = useRef<HTMLElement>(null);
   useEffect(() => {
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const first = ref.current?.querySelector<HTMLElement>('input:not(:disabled)') ?? ref.current?.querySelector<HTMLElement>('button:not(:disabled)'); first?.focus();
+    const controls = dialogControls(ref.current);
+    (controls.find(element => element.matches('input')) ?? controls[0] ?? ref.current)?.focus();
     return () => previous?.focus();
   }, []);
-  return <section {...props} ref={ref} onKeyDown={event => {
+  return <section {...props} ref={ref} tabIndex={-1} onKeyDown={event => {
     if (event.key === 'Escape' && !locked && onClose) { event.preventDefault(); onClose(); }
     if (event.key !== 'Tab') return;
-    const elements = [...(ref.current?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), summary, [tabindex="0"]') ?? [])].filter(element => element.offsetParent !== null);
-    const first = elements[0]; const last = elements.at(-1);
-    if (!first) { event.preventDefault(); return; }
-    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
-    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+    const controls = dialogControls(ref.current);
+    const first = controls[0]; const last = controls.at(-1);
+    const active = document.activeElement;
+    if (!controls.length || active === ref.current || active === (event.shiftKey ? first : last)) {
+      event.preventDefault();
+      (event.shiftKey ? last : first)?.focus();
+    }
   }}>{children}</section>;
 }
 export const Dialog = styled(DialogFrame)({ display: 'flex', flexDirection: 'column', maxHeight: '90vh', width: 600, maxWidth: '100%', borderRadius: 16, background: 'var(--surface)', boxShadow: tokens.shadows.dialog }, enter);

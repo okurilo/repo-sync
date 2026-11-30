@@ -28,7 +28,7 @@ async function incoming() {
   await finish('branchContext', { branches: ['main','feature'], defaultBranch: 'main' });
   assert.equal(props().step, 'source'); assert.equal(queue.length, 0, 'no automatic incoming analysis');
 }
-async function compare() { props().sourceControls.props.compare({mode:'branch',branch:'feature',baseBranch:'main'}); await finish('analyze', analysis); assert.equal(props().step, 'compare'); }
+async function compare(result = analysis) { props().sourceControls.props.compare({mode:'branch',branch:'feature',baseBranch:'main'}); await finish('analyze', result); assert.equal(props().step, 'compare'); }
 (async () => {
   await incoming();
   props().sourceControls.props.change({mode:'branches',branch:'main',baseBranch:'feature'}); await tick(); assert.equal(queue.length, 0, 'changing mode does not analyze');
@@ -434,5 +434,83 @@ async function compare() { props().sourceControls.props.compare({mode:'branch',b
   assert(unavailable?.props.disabled, 'a removed branch remains visible as unavailable');
   props().setStep('source'); find(props().sourceControls, 'LocalCompareSource').props.change(missingBranch);
   assert(button(props().sourceControls, 'Показать изменения').props.disabled, 'a removed branch cannot be compared');
-  console.log('PASS: explicit sources, local-only A/B mode, completion folder routing, no automatic analysis, back/selection/consent, single-flight, local blocker, apply, review/scan failure, export and retry');
+
+  profile.role = 'internal'; states[0] = settings;
+  await incoming(); await compare();
+  const filters = { extra: ['code.ts'], disabled: [] };
+  const projectFailure = assert.rejects(props().fileFilters.props.save(null, filters), /Ошибка записи/);
+  await tick();
+  const failedProjectSave = queue.shift();
+  assert.equal(failedProjectSave.name, 'saveFilters');
+  failedProjectSave.reject(new Error('Ошибка записи')); await projectFailure;
+  assert.equal(props().comparison.token, 't', 'a failed save leaves the comparison open');
+  assert(props().selectedIncomingPaths.includes('code.ts'));
+  assert(button(view({}), 'Проверить и применить').props.disabled, 'quick apply is blocked after a failed project filter save');
+  props().onSelectedIncomingPathsChange(['code.ts', 'b.svg']);
+  assert(button(view({}), 'Проверить и применить').props.disabled, 'changing the selection cannot unblock a comparison with an unsaved filter');
+  const projectRetry = props().fileFilters.props.save(null, filters);
+  await finish('saveFilters', { ...settings, profiles: [{ ...profile, filters }] });
+  const filtered = { ...analysis, token: 'filtered', entries: [{ ...entries[0], excludedBy: 'code.ts' }, ...entries.slice(1)] };
+  await finish('analyze', filtered); await projectRetry;
+  assert.deepEqual([...props().selectedIncomingPaths], ['b.svg']);
+  assert(!button(view({}), 'Проверить и применить').props.disabled, 'saving and recalculating restores quick apply');
+
+  props().checkSelection(); await finish('localState', local);
+  await finish('prepareIncoming', { token: 'prepared-to-apply', entries: [entries[2]] });
+  find(render(), 'AppShell').props.settings();
+  const globalFailure = assert.rejects(find(render(), 'FileFilters').props.save(['*.svg']), /Ошибка записи/);
+  await tick();
+  const failedGlobalSave = queue.shift();
+  assert.equal(failedGlobalSave.name, 'saveFilters');
+  failedGlobalSave.reject(new Error('Ошибка записи')); await globalFailure;
+  find(render(), 'Dialog').props.onClose();
+  assert.equal(props().importPreview.token, 'prepared-to-apply');
+  assert(button(view({}), 'Применить изменения · 1').props.disabled, 'applying an already prepared preview is blocked after a failed global filter save');
+  button(view({}), 'Повторить сравнение').props.onClick();
+  await finish('analyze', { ...filtered, token: 'compared-again' });
+  assert.equal(props().importPreview, null);
+  assert(!button(view({}), 'Проверить и применить').props.disabled, 'explicitly recalculating restores quick apply with the saved filters');
+  assert.equal(queue.length, 0, 'recovering from a filter save failure never writes files');
+
+  const maskModule = { exports: {} };
+  const maskState = [];
+  let maskIndex = 0;
+  let maskInputFocused = false;
+  const maskCode = ts.transpileModule(fs.readFileSync('src/renderer/features/FileFilters.tsx', 'utf8'), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } }).outputText;
+  vm.runInNewContext(maskCode, { exports: maskModule.exports, require(name) {
+    if (name === 'react') return { useId: () => 'mask', useRef: current => ({ current }), useState(initial) {
+      const index = maskIndex++;
+      if (!(index in maskState)) maskState[index] = initial;
+      return [maskState[index], value => { maskState[index] = value; }];
+    } };
+    if (name === '../../shared/fileRules') return require('../dist/main/shared/fileRules.js');
+    if (name === 'react/jsx-runtime' || name === 'styled-components') return require(name);
+    return new Proxy({}, { get: (_, key) => component(key) });
+  } });
+  function maskView(editorProps) {
+    maskIndex = 0;
+    const node = maskModule.exports.FileFilters(editorProps);
+    const [textarea] = options(node, 'textarea');
+    textarea.ref.current = { focus() { maskInputFocused = true; } };
+    return node;
+  }
+  for (const scope of ['project', 'global']) {
+    maskState.length = 0;
+    await incoming(); await compare({ ...analysis, token: `invalid-mask-${scope}` });
+    if (scope === 'global') find(render(), 'AppShell').props.settings();
+    const editorProps = (scope === 'global' ? find(render(), 'FileFilters') : props().fileFilters).props;
+    options(maskView(editorProps), 'textarea')[0].props.onChange({ target: { value: 'src\\code.ts' } });
+    options(maskView(editorProps), 'form')[0].props.onSubmit({ preventDefault() {} });
+    assert(!button(view({}), 'Проверить и применить').props.disabled, 'an invalid draft alone does not block quick apply');
+    button(maskView(editorProps), 'Сохранить маски').props.onClick();
+    await tick();
+    assert.equal(queue.length, 0, 'local validation must reject the save without IPC');
+    assert(button(view({}), 'Проверить и применить').props.disabled, `invalid ${scope} save blocks quick apply`);
+    maskInputFocused = false;
+    button(maskView(editorProps), 'Отменить изменения').props.onClick();
+    assert(maskInputFocused, 'cancelling the draft restores focus to the retained textarea');
+    assert.equal(options(maskView(editorProps), 'textarea')[0].props.value, '');
+    if (scope === 'global') find(render(), 'Dialog').props.onClose();
+  }
+  console.log('PASS: explicit sources, local-only A/B mode, completion folder routing, no automatic analysis, back/selection/consent, single-flight, local blocker, apply, review/scan failure, filter save failure, invalid mask and draft focus, export and retry');
 })().catch(error => { console.error(error); process.exitCode = 1; });

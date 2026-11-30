@@ -150,10 +150,10 @@ export function Comparison({ comparison, busy, onBusy, request, selectable = fal
     <div style={{ display: 'flex', alignItems: 'baseline', gap: 12, flexWrap: 'wrap', justifyContent: 'space-between' }}><h3>Изменения файлов</h3><span style={{ color: 'var(--muted)', fontSize: 12, fontVariantNumeric: 'tabular-nums' }}>Показано: {shownEntries.length} из {comparison.entries.length}{comparison.lineChanges && <> · <span style={{ color: 'var(--success)' }}>+{comparison.lineChanges.added}</span> <span style={{ color: 'var(--danger)' }}>−{comparison.lineChanges.removed}</span> строк</>}</span></div>
     <details style={{ marginTop: 10 }}><summary>Настройки просмотра{filters ? ` · активны: ${options.filter(option => filters & option.bit).length}` : ''}</summary>
       <div style={{ display: 'flex', gap: '8px 16px', margin: '12px 0', flexWrap: 'wrap', fontSize: 12 }}>{options.map(option => <label key={option.bit} style={{ display: 'flex', alignItems: 'center', gap: 6 }}><input type="checkbox" checked={!!(filters & option.bit)} disabled={loading || busy} onChange={event => setFilters(previous => event.target.checked ? option.bit === 8 ? 8 : (previous & 7) | option.bit : previous & ~option.bit)} />Не учитывать {option.label} · {comparison.entries.filter(entry => entry.ignoredBy?.includes(option.bit)).length}</label>)}</div>
-      {fileFilters}
       <small>Фильтры пробелов меняют только просмотр. Выбранные файлы, пакет и применение не меняются. {filters === 8 ? 'Режим compare-projects сворачивает все пробельные последовательности, включая пробелы внутри строк. Это не проверка равнозначности кода.' : 'Пробелы внутри строк и комментарии учитываются.'}</small>
       <details style={{ marginTop: 10 }}><summary>Границы сравнения</summary><code>{comparison.from ?? 'Первичная синхронизация'} → {comparison.to}</code></details>
     </details>
+    {fileFilters && <details style={{ marginTop: 10 }}><summary>Исключения из переноса</summary>{fileFilters}</details>}
     {(filters !== 0 || query) && <p role="status">Скрыто просмотром: {comparison.entries.length - entries.length}. Выбор файлов сохранён.</p>}
   </Bar>
     {error && <Bar role="alert">{error}</Bar>}
