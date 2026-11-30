@@ -2,6 +2,7 @@ import { mkdir, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { minimatch } from 'minimatch';
 import { randomUUID } from 'node:crypto';
+import { MAX_FILE_RULE_LENGTH, MAX_FILE_RULES, validFileRule } from '../../shared/fileRules';
 import type { Baseline, Environment, Profile, ProjectFilters, Settings, Source } from '../../shared/types';
 import { integer, MAX_BYTES, object, parseFile, string } from '../transport';
 import { scopeHash, validatePath, validateSource } from './git';
@@ -34,9 +35,9 @@ export function parseSource(value: unknown, mode: Environment): Source {
   return result;
 }
 export function parseRules(value: unknown): string[] {
-  if (!Array.isArray(value) || value.length > 200) throw new Error('Можно задать не более 200 glob-масок.');
-  const rules = [...new Set(value.map(rule => string(rule, 512).trim()).filter(Boolean))];
-  if (rules.some(rule => rule.startsWith('!') || rule.includes('\\') || rule.startsWith('/') || minimatch.makeRe(rule, { dot: true, nonegate: true }) === false)) throw new Error('Используйте относительные glob-маски с / без отрицания !.');
+  if (!Array.isArray(value) || value.length > MAX_FILE_RULES) throw new Error(`Можно задать не более ${MAX_FILE_RULES} glob-масок.`);
+  const rules = [...new Set(value.map(rule => string(rule, MAX_FILE_RULE_LENGTH).trim()).filter(Boolean))];
+  if (rules.some(rule => !validFileRule(rule))) throw new Error('Используйте относительные glob-маски с / без отрицания !.');
   return rules;
 }
 export function parseFilters(value: unknown): ProjectFilters {

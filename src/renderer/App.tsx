@@ -292,15 +292,19 @@ export function App(): React.JSX.Element {
   const retryReview = direction === 'outgoing' && analysis && !reviewReady && (step === 'security' || step === 'apply')
     ? () => updateReview(selectedIncomingPaths, redactedIds) : undefined;
   async function saveFileFilters(global: string[] | null, filters?: ProjectFilters): Promise<void> {
-    await run(async () => {
-      const next = await api.saveFilters(global, filters ? profile?.id : undefined, filters); setSettings(next);
+    const failure = await run(async () => {
+      setOperationLabel('Сохранение файловых масок…');
+      try { setSettings(await api.saveFilters(global, filters ? profile?.id : undefined, filters)); }
+      catch (cause) { return cause instanceof Error ? cause : new Error('Не удалось сохранить маски.'); }
       if (profile && (analysis || packageComparison) && (step === 'compare' || step === 'security' || step === 'apply')) { const files = packageFile.current;
+        setOperationLabel('Пересчёт сравнения…');
         setStep('compare'); setAnalysis(null); setPackageComparison(null); setImportPreview(null); setOverwriteToken(''); setExportReview(null); setReviewReady(false); setKept([]); setRedactedIds([]); setOverride(false);
         if (files) { const result = await api.loadPackage(files, profile.id); setPackageComparison(result); setSelectedIncomingPaths(selectedIncomingPaths.filter(path => result.entries.some(entry => entry.path === path && !entry.excludedBy))); }
         else { const result = await api.analyze(profile.id, direction, direction === 'incoming' ? incomingSelection : undefined, direction === 'outgoing' ? outgoingSelection : undefined); setAnalysis(result); setSelectedIncomingPaths(selectedIncomingPaths.filter(path => result.entries.some(entry => entry.path === path && !entry.excludedBy))); }
         setNotice('Правила применены. Выбор и готовность пересчитаны.');
       }
     });
+    if (failure) throw failure;
   }
   const fileFilters = settings && profile ? <FileFilters key={`${profile.id}:${JSON.stringify(settings.globalExclusions)}:${JSON.stringify(profile.filters)}`} settings={settings} profile={profile} busy={locked} save={saveFileFilters} /> : null;
   function showFinding(finding: Finding): void { if (analysis) void run(() => api.openFinding(analysis.token, finding.id)); }
@@ -435,7 +439,18 @@ export function App(): React.JSX.Element {
     if (!result.ok) throw new Error(result.message);
     return result.value;
   }} save={next => void run(async () => { setSettings(await api.saveProfile(next)); setSelected(next.id); setDraft(null); reset(); await readLocal(next); })} remove={settings?.profiles.some(p => p.id === draft.id) ? () => { void run(async () => { setSettings(await api.deleteProfile(draft.id)); setDraft(null); home(); }); } : undefined} />}
-  {appSettings && <Overlay><Dialog onClose={() => setAppSettings(false)} locked={locked} role="dialog" aria-modal="true" aria-labelledby="app-settings-title"><DialogHeader><h2 id="app-settings-title">Настройки</h2><IconButton aria-label="Закрыть" disabled={locked} onClick={() => setAppSettings(false)}><Icon name="close" /></IconButton></DialogHeader><DialogBody><AppUpdate state={appUpdateState} branch={updateBranch} change={setUpdateBranch} checked={setAppUpdateState} busy={locked || !!step} run={operation => { setOperationLabel('Обновление приложения…'); void run(operation); }} />{error && <Status $error role="alert">{error}</Status>}{settings && <FileFilters key={JSON.stringify(settings.globalExclusions)} settings={settings} busy={locked} save={saveFileFilters} />}<h3>Папка для пакетов</h3><code>{settings?.outputDirectory || 'Не выбрана'}</code><Button disabled={locked || !!step} onClick={() => void run(async () => { const directory = await api.chooseDirectory(); if (directory) setSettings(await api.setOutputDirectory(directory)); })}>Выбрать папку</Button><Muted>RepoSync работает локально, без телеметрии. Тип профиля — локальный или удалённый — задаётся для каждого репозитория.</Muted>{step && <small>Папку можно выбрать рядом с кнопкой создания пакета.</small>}</DialogBody></Dialog></Overlay>}
+  {appSettings && <Overlay style={{ gridTemplateColumns: 'minmax(0, 1fr)' }}><Dialog onClose={() => setAppSettings(false)} locked={locked} role="dialog" aria-modal="true" aria-labelledby="app-settings-title">
+    <DialogHeader><h2 id="app-settings-title">Настройки</h2><IconButton aria-label="Закрыть" disabled={locked} onClick={() => setAppSettings(false)}><Icon name="close" /></IconButton></DialogHeader>
+    <DialogBody>
+      <AppUpdate state={appUpdateState} branch={updateBranch} change={setUpdateBranch} checked={setAppUpdateState} busy={locked || !!step} run={operation => { setOperationLabel('Обновление приложения…'); void run(operation); }} />
+      {error && <Status $error role="alert">{error}</Status>}
+      {settings && <FileFilters key={JSON.stringify(settings.globalExclusions)} settings={settings} busy={locked} save={saveFileFilters} />}
+      <h3>Папка для пакетов</h3><code>{settings?.outputDirectory || 'Не выбрана'}</code>
+      <Button disabled={locked || !!step} onClick={() => void run(async () => { const directory = await api.chooseDirectory(); if (directory) setSettings(await api.setOutputDirectory(directory)); })}>Выбрать папку</Button>
+      <Muted>RepoSync работает локально, без телеметрии. Тип профиля — локальный или удалённый — задаётся для каждого репозитория.</Muted>
+      {step && <small>Папку можно выбрать рядом с кнопкой создания пакета.</small>}
+    </DialogBody>
+  </Dialog></Overlay>}
 
   </>;
 }
