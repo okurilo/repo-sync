@@ -309,7 +309,7 @@ export function App(): React.JSX.Element {
     const filename = packageFile.current; const paths = selectedIncomingPaths;
     const wasSourceStep = step === 'source';
     const inWorkflow = step !== null;
-    if (inWorkflow && !wasSourceStep) setStep('loading');
+    if (step === 'security' || step === 'apply') setStep('compare');
     setOperationLabel('Переключение локальной ветки…');
     setImportPreview(null); setOverwriteToken(''); setAnalysis(null); setPackageComparison(null); setExportReview(null); setReviewReady(false);
     setKept([]); setRedactedIds([]); setOverride(false); setLocalGit(null); setLocalError('');

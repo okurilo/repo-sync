@@ -214,6 +214,18 @@ async function compare() { props().sourceControls.props.compare({mode:'branch',b
   props().retryComparison(); await finish('analyze', { ...analysis, entries: [...entries, { path: 'new.ts', operation: 'ADD' }] });
   assert.deepEqual([...props().selectedIncomingPaths], ['code.ts'], 'a repeated comparison never adds newly discovered files to the explicit selection');
   assert.equal(queue.length, 0, 'retry does not automatically prepare or write files');
+  props().onSelectedIncomingPathsChange([]);
+  props().localBranchControl.props.switchBranch('other');
+  await finish('switchLocalBranch', { ...local, branch: 'other', branches: ['main', 'other'] });
+  await finish('settings', { ...settings, profiles: [targetBranch] });
+  const failedBranchComparison = queue.shift();
+  assert.equal(failedBranchComparison.name, 'analyze');
+  failedBranchComparison.reject(new Error('Удалённый Git недоступен')); await tick();
+  assert.equal(props().step, 'compare', 'a failed branch comparison stays on the file selection step');
+  props().retryComparison(); await finish('analyze', analysis);
+  assert.equal(props().selectedIncomingPaths.length, 0, 'retry preserves an explicitly empty selection after changing branches');
+  assert.equal(queue.length, 0, 'branch comparison retry does not prepare or write files');
+  states[0] = settings;
   profile.role='external'; find(render(),'AppShell').props.repositories();
   find(render(),'RepositoryCard').props.importPackage(); await finish('choosePackage',['part.md']);
   assert.equal(props().step,'loading','package loading owns a stable frame before Git read'); await finish('localState',local);
@@ -253,6 +265,9 @@ async function compare() { props().sourceControls.props.compare({mode:'branch',b
   const selectionProps={step:'compare',direction:'incoming',locked:false,error:'',comparison:{...props().comparison,entries:[]},selectedIncomingPaths:[]};
   assert(!button(view(selectionProps),'Проверить результат').props.disabled,'empty diff can be checked without writing');
   assert(button(view({...selectionProps,comparison:props().comparison}),'Проверить выбранные файлы').props.disabled,'empty selection of nonempty diff cannot proceed');
+  const failedBranchView = view({ ...selectionProps, comparison: null, error: 'Удалённый Git недоступен', profile: { ...profile, role: 'internal' }, retryComparison() {} });
+  assert(button(failedBranchView, 'Повторить сравнение'), 'a failed branch comparison keeps its retry action visible');
+  assert(!button(failedBranchView, 'Проверить выбранные файлы'), 'a failed branch comparison has no file check action until it succeeds');
   const unavailablePaths = ['archive.bin'];
   let reopened = false;
   const allUnavailable = view({ ...selectionProps, comparison: { ...selectionProps.comparison, unavailablePaths }, choosePackage: () => { reopened = true; } });

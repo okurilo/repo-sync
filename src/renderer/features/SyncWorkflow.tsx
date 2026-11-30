@@ -78,7 +78,7 @@ export function SyncWorkflow({ localProblem, operationLabel, sourceSummary, loca
       {missingAttachments}
       <Button $primary disabled={locked} onClick={choosePackage}>Открыть пакет заново</Button>
     </>}
-    {step === 'compare' && !attachmentsRequired && <>
+    {step === 'compare' && comparison && !attachmentsRequired && <>
       <p style={{ fontSize: 13, color: 'var(--muted)' }}>{direction === 'incoming' ? 'Выбранные операции могут добавить, изменить, удалить или переименовать файлы в рабочей копии.' : workingSource ? 'В пакет войдут выбранные текущие файлы с диска, включая незакоммиченные изменения.' : 'В пакет войдут выбранные версии из коммита. Незакоммиченные изменения не включаются.'}{direction === 'outgoing' && !!analysis?.changes.DELETE && ' Удаления по умолчанию не выбраны.'}</p>
       {direction === 'outgoing' && <details style={{ marginBottom: 16 }}><summary>Состав пакета · {includeImages ? 'с изображениями' : 'без изображений'}</summary><label style={{ display: 'flex', gap: 8, margin: '12px 0' }}><input type="checkbox" disabled={locked} checked={includeImages} onChange={event => toggleImages(event.target.checked)} />Включать изображения</label><small>При выключении изображения, их удаления и переименования не передаются. Изображения у получателя сохраняются.</small></details>}
       {preview}
