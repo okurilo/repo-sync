@@ -3,15 +3,14 @@ import { createHash } from 'node:crypto';
 import { lstat, mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { minimatch } from 'minimatch';
+import { isSupportedFilePath } from '../../shared/fileRules';
 import type { LocalGitState, ProjectGitSummary, BranchContext, CommitOption, Environment, FileEntry, Profile, RemoteUpdate, Source } from '../../shared/types';
 
 export const sha256 = (bytes: Buffer | string): string => createHash('sha256').update(bytes).digest('hex');
 const runningGit = new Set<() => void>();
 export const stopGit = (): void => { for (const stop of runningGit) stop(); };
 export const validatePath = (name: string): void => {
-  if (!name || name !== name.normalize('NFC') || name.includes('\\') || /[<>:"|?*\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/.test(name) || path.posix.isAbsolute(name)
-    || name.split('/').some(p => !p || p === '.' || p === '..' || /^(?:\.git(?:~\d+)?|git~\d+)$/i.test(p)
-      || /[. ]$/.test(p) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(p))) {
+  if (!isSupportedFilePath(name)) {
     throw new Error('Небезопасный или несовместимый путь в репозитории');
   }
 };

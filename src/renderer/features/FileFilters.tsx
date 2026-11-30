@@ -1,6 +1,6 @@
 import { useId, useRef, useState } from 'react';
 import styled from 'styled-components';
-import { effectiveRules, excludedRule, MAX_FILE_RULE_LENGTH, MAX_FILE_RULES, validFileRule } from '../../shared/fileRules';
+import { effectiveRules, excludedRule, isSupportedFilePath, MAX_FILE_RULE_LENGTH, MAX_FILE_RULES, validFileRule } from '../../shared/fileRules';
 import type { Profile, ProjectFilters, Settings } from '../../shared/types';
 import { Icon } from '../Appearance';
 import { Button, Row } from '../ui/components';
@@ -43,8 +43,8 @@ export function FileFilters({ settings, profile, busy, save }: Props): React.JSX
   const pendingRules = inputChanged || !!(edit && edit.value.trim() !== edit.rule);
   const changed = JSON.stringify(rules) !== JSON.stringify(original) || inheritanceChanged || pendingRules;
   const activeRules = profile ? effectiveRules(settings, { ...profile, filters: { extra: rules, disabled } }) : rules;
-  const sampleInvalid = path.includes('\\') || path.split('/').some(part => !part || part === '.' || part === '..');
-  const matched = !pendingRules && !sampleInvalid ? excludedRule(path, undefined, activeRules) : undefined;
+  const sampleValid = isSupportedFilePath(path);
+  const matched = !pendingRules && sampleValid ? excludedRule(path, undefined, activeRules) : undefined;
 
   function revise(current: string[], value: string, oldRule?: string): string[] | undefined {
     const field = oldRule === undefined ? 'add' : 'edit';
@@ -142,8 +142,8 @@ export function FileFilters({ settings, profile, busy, save }: Props): React.JSX
       </RuleRow>)}</RuleList>
     </details>}
     <details><summary>Проверить путь</summary><label style={{ marginTop: 8 }}>
-      Путь относительно корня<input value={path} onChange={event => setPath(event.target.value)} placeholder="src/example.test.ts" spellCheck={false} />
-    </label><small role="status" style={{ display: 'block', marginTop: 6 }}>{pendingRules ? 'Добавьте введённые маски или завершите правку кнопкой «Готово».' : !path ? 'Проверка использует маски из списков выше.' : sampleInvalid ? 'Введите путь от корня репозитория с разделителем /.' : matched ? <>Будет исключён по маске <code>{matched}</code></> : 'Ни одна маска не исключает этот путь.'}</small></details>
+      Путь относительно корня<input value={path} onChange={event => setPath(event.target.value)} aria-invalid={!!path && !sampleValid} aria-describedby={`${id}-path-status`} placeholder="src/example.test.ts" spellCheck={false} />
+    </label><small id={`${id}-path-status`} role="status" style={{ display: 'block', marginTop: 6 }}>{path && !sampleValid ? 'Недопустимый путь. Укажите путь от корня репозитория.' : pendingRules ? 'Добавьте введённые маски или завершите правку кнопкой «Готово».' : !path ? 'Проверка использует маски из списков выше.' : matched ? <>Будет исключён по маске <code>{matched}</code></> : 'Ни одна маска не исключает этот путь.'}</small></details>
     <Row style={{ gap: 8, paddingTop: 12, borderTop: '1px solid var(--line)' }}>
       <Button type="button" $primary disabled={busy || !changed} onClick={() => void apply()}>Сохранить маски</Button>
       {changed && <Button type="button" disabled={busy} onClick={() => resetDraft(original, originalDisabled)}>Отменить изменения</Button>}
