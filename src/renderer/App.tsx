@@ -131,11 +131,14 @@ export function App(): React.JSX.Element {
     const source = { ...current.sources.internal!, commit: undefined };
     setCommits(await api.listCommits(source)); setLocalBranches(await api.listBranches(source)); setStep('source');
   }
-  async function compareOutgoing(): Promise<void> {
+  async function compareOutgoing(previousPaths?: string[]): Promise<void> {
     if (!profile) return;
-    setOperationLabel('Расчёт исходящих изменений…'); setStep('source'); setSelectedIncomingPaths([]); setAnalysis(null); setExportReview(null); setReviewReady(false); setImportPreview(null); setOverwriteToken(''); setKept([]); setRedactedIds([]); setOverride(false); rememberedImages.current = [];
+    setOperationLabel('Расчёт исходящих изменений…');
+    if (!previousPaths) { setStep('source'); setSelectedIncomingPaths([]); }
+    setAnalysis(null); setExportReview(null); setReviewReady(false); setImportPreview(null); setOverwriteToken(''); setKept([]); setRedactedIds([]); setOverride(false); rememberedImages.current = [];
     const result = await api.analyze(profile.id, 'outgoing', undefined, outgoingSelection);
-    setAnalysis(result); setSelectedIncomingPaths(result.entries.filter(entry => entry.operation !== 'DELETE' && !entry.excludedBy && (includeImages || !imageOperation(entry))).map(entry => entry.path)); setStep('compare'); setSettings(await api.settings());
+    const previous = previousPaths && new Set(previousPaths);
+    setAnalysis(result); setSelectedIncomingPaths(result.entries.filter(entry => !entry.excludedBy && (includeImages || !imageOperation(entry)) && (previous ? previous.has(entry.path) : entry.operation !== 'DELETE')).map(entry => entry.path)); setStep('compare'); setSettings(await api.settings());
   }
   function changeSelection(selection: IncomingSelection): void {
     if (profile) rememberIncomingSelection(profile, selection);
@@ -159,17 +162,39 @@ export function App(): React.JSX.Element {
     setIncludeImages(enabled); changePaths(paths, enabled);
     void run(async () => { setOperationLabel('Пересчёт выбранных файлов…'); const result = await api.selectExport(analysis.token, paths); setExportReview(result); });
   }
-  async function compareIncoming(selection: IncomingSelection): Promise<void> {
+  async function compareIncoming(selection: IncomingSelection, previousPaths?: string[]): Promise<void> {
     if (!profile) return;
-    setOperationLabel('Расчёт выбранных изменений…'); setStep('source'); setIncomingSelection(selection); setImportPreview(null); setAnalysis(null); setSelectedIncomingPaths([]);
+    setOperationLabel('Расчёт выбранных изменений…');
+    if (!previousPaths) { setStep('source'); setSelectedIncomingPaths([]); }
+    setIncomingSelection(selection); setImportPreview(null); setOverwriteToken(''); setAnalysis(null);
     const result = await api.analyze(profile.id, 'incoming', selection);
-    setAnalysis(result); setSelectedIncomingPaths(result.entries.filter(entry => !entry.excludedBy).map(entry => entry.path)); setStep('compare');
+    const previous = previousPaths && new Set(previousPaths);
+    setAnalysis(result); setSelectedIncomingPaths(result.entries.filter(entry => !entry.excludedBy && (!previous || previous.has(entry.path))).map(entry => entry.path)); setStep('compare');
   }
   async function importPackage(current: Profile | undefined = profile): Promise<void> {
     if (!current?.sources.internal) throw new Error('Сначала настройте локальный репозиторий');
     const file = await api.choosePackage(); if (!file) { setError(error); return; }
     reset(); setSelected(current.id); setDirection('incoming'); setStep('loading'); await readLocal(current); packageFile.current = file; setOperationLabel('Чтение и проверка частей пакета…');
     const result = await api.loadPackage(file, current.id); setPackageComparison(result); setSelectedIncomingPaths(result.entries.filter(entry => !entry.excludedBy).map(entry => entry.path)); setStep('compare');
+  }
+  async function retryComparison(): Promise<void> {
+    if (!profile) return;
+    if (step === 'loading' && !selectedIncomingPaths.length) {
+      if (profile.role === 'external') return importPackage();
+      return begin(direction, profile, outgoingSelection);
+    }
+    const files = packageFile.current;
+    if (files) {
+      setOperationLabel('Повторное чтение частей пакета…');
+      setImportPreview(null); setOverwriteToken(''); setPackageComparison(null);
+      const result = await api.loadPackage(files, profile.id);
+      const previous = new Set(selectedIncomingPaths);
+      setPackageComparison(result); setSelectedIncomingPaths(result.entries.filter(entry => !entry.excludedBy && previous.has(entry.path)).map(entry => entry.path)); setStep('compare');
+    } else {
+      const previous = step === 'source' ? undefined : selectedIncomingPaths;
+      if (direction === 'incoming') await compareIncoming(incomingSelection, previous);
+      else await compareOutgoing(previous);
+    }
   }
   const comparison: CodeComparison | null = useMemo(() => packageComparison ? { ...packageComparison, token: importPreview?.token ?? packageComparison.token } : (analysis ? { token: importPreview?.token ?? analysis.token, from: analysis.sourceState, to: analysis.state, entries: analysis.entries.map(entry => direction === 'outgoing' && !includeImages && imageOperation(entry) ? { ...entry, excludedBy: entry.excludedBy ?? 'Изображения выключены' } : entry), lineChanges: analysis.lineChanges } : null), [packageComparison, importPreview?.token, analysis, direction, includeImages]);
   const selectionKey = `${selected}:${direction}:${packageComparison?.token ?? analysis?.token ?? ''}:${JSON.stringify(selectedIncomingPaths)}`;
@@ -219,7 +244,7 @@ export function App(): React.JSX.Element {
     paths = paths.filter(path => allowed.has(path));
     setSelectedIncomingPaths(paths); setRedactedIds(masks); setOverride(false); setReviewReady(false);
     void run(async () => { setOperationLabel('Пересчёт выгрузки…'); const activePaths = new Set(paths); const findingPaths = new Map((exportReview?.originalFindings ?? analysis.findings).map(finding => [finding.id, finding.path])); const activeMasks = masks.filter(id => activePaths.has(findingPaths.get(id) ?? ''));
-      const result = await api.selectExport(analysis.token, paths, activeMasks); setRedactedIds([...new Set([...masks, ...(result.redactedIds ?? [])])]); setExportReview(result); setSettings(await api.settings()); setReviewReady(true); });
+      const result = await api.selectExport(analysis.token, paths, activeMasks); setExportReview(result); setSettings(await api.settings()); setReviewReady(true); });
   }
   function toggleReviewPath(path: string, included: boolean): void {
     if (!analysis || locked) return;
@@ -235,6 +260,8 @@ export function App(): React.JSX.Element {
     const masks = choice === 'mask' ? [...new Set([...redactedIds, ...ids])] : redactedIds.filter(id => !idSet.has(id));
     if (masks.length !== redactedIds.length || masks.some((id, index) => id !== redactedIds[index])) updateReview(selectedIncomingPaths, masks);
   }
+  const requestedMasks = new Set(redactedIds);
+  const automaticMaskIds = reviewReady ? (exportReview?.redactedIds ?? []).filter(id => !requestedMasks.has(id)) : [];
   async function saveFileFilters(global: string[] | null, filters?: ProjectFilters): Promise<void> {
     await run(async () => {
       const next = await api.saveFilters(global, filters ? profile?.id : undefined, filters); setSettings(next);
@@ -253,7 +280,8 @@ export function App(): React.JSX.Element {
     const filename = packageFile.current; const paths = selectedIncomingPaths;
     const wasSourceStep = step === 'source';
     const inWorkflow = step !== null;
-    if (inWorkflow) setStep('loading'); setOperationLabel('Переключение локальной ветки…');
+    if (inWorkflow && !wasSourceStep) setStep('loading');
+    setOperationLabel('Переключение локальной ветки…');
     setImportPreview(null); setOverwriteToken(''); setAnalysis(null); setPackageComparison(null); setExportReview(null); setReviewReady(false);
     setKept([]); setRedactedIds([]); setOverride(false); setLocalGit(null); setLocalError('');
     let switched: LocalGitState;
@@ -267,12 +295,20 @@ export function App(): React.JSX.Element {
     const current = nextSettings.profiles.find(item => item.id === profile.id);
     if (!current) throw new Error('Профиль не найден после переключения ветки.');
     setStatus({});
-    if (!inWorkflow) { setNotice(`Ветка «${switched.branch}» выбрана для синхронизации.`); return; }
+    const switchedNotice = `Ветка «${switched.branch}» выбрана для синхронизации.`;
+    if (!inWorkflow) { setNotice(switchedNotice); return; }
+    if (direction === 'outgoing' && outgoingSelection.mode === 'compare' && outgoingSelection.toWorking && switched.branch !== outgoingSelection.toBranch) {
+      setStep('source');
+      setNotice(switchedNotice);
+      return;
+    }
     if (direction === 'outgoing' && outgoingSelection.mode === 'commit') {
       const nextSelection: OutgoingSelection = { mode: 'commit' };
       setOutgoingSelection(nextSelection);
+      setCommits([]);
       setCommits(await api.listCommits({ ...current.sources.internal!, commit: undefined }));
     }
+    if (wasSourceStep) { setNotice(switchedNotice); return; }
     setOperationLabel('Повторная проверка выбранных изменений…');
     const result = filename
       ? await api.loadPackage(filename, current.id)
@@ -280,7 +316,7 @@ export function App(): React.JSX.Element {
     if (filename) setPackageComparison(result as CodeComparison); else setAnalysis(result as Analysis);
     setSelectedIncomingPaths(paths.filter(path => result.entries.some(entry => entry.path === path && !entry.excludedBy)));
     setStep('compare');
-    setNotice(`Ветка «${switched.branch}» выбрана для синхронизации. ${wasSourceStep ? 'Сравнение обновлено.' : 'Сравнение и проверка обновлены.'}`);
+    setNotice(`${switchedNotice} Сравнение обновлено. Можно проверить выбранные файлы.`);
   }
   const localStatus = profile?.sources.internal ? <LocalRepositoryState source={profile.sources.internal} state={localGit} error={localError} busy={locked} showQuickSwitch={!!step} refresh={() => void run(async () => { setImportPreview(null); if (step === 'apply') setStep('compare'); await readLocal(profile); })} switchBranch={() => void run(async () => {
         await switchSyncBranch();
@@ -301,7 +337,8 @@ export function App(): React.JSX.Element {
     switchBranch={branch => void run(() => switchSyncBranch(branch))}
   /> : null;
   const incomingControls = profile && direction === 'incoming' && profile.role === 'internal' && step !== 'done' && <IncomingSource branch={profile.sources.global?.branch ?? ''} context={branchContext} selection={incomingSelection} commits={commits} busy={locked} change={changeSelection} reset={() => { changeSelection(defaultIncomingSelection(profile, branchContext)); forgetIncomingSelection(profile); }} reload={() => void run(async () => { if (!profile.sources.global) return; setOperationLabel('Обновление веток и истории…'); const source = { ...profile.sources.global, branch: incomingSelection.branch ?? profile.sources.global.branch }; setAnalysis(null); setImportPreview(null); setSelectedIncomingPaths([]); setStep('source'); setBranchContext(await api.branchContext(source)); if (incomingSelection.mode === 'commit' || incomingSelection.mode === 'range') setCommits((await api.refreshSource(source)).commits); })} compare={selection => void run(() => compareIncoming(selection))} />;
-  const sourceControls = direction === 'incoming' ? incomingControls : profile && <SourceForm aria-label="Источник пакета"><fieldset disabled={locked}><label>Источник файлов<select value={outgoingSelection.mode} onChange={event => { const mode = event.target.value; setOutgoingSelection(mode === 'working' ? { mode: 'working' } : mode === 'compare' ? { mode: 'compare', fromBranch: profile.sources.internal?.branch ?? '', toBranch: profile.sources.internal?.branch ?? '' } : { mode: 'commit' }); setAnalysis(null); setExportReview(null); setReviewReady(false); setError(''); }}><option value="commit" disabled={!profile.sources.global}>Из коммита</option><option value="working" disabled={!profile.sources.global}>Из рабочей копии</option><option value="compare">Сравнить две версии Git</option></select><small>{!profile.sources.global ? 'Без удалённого Git выберите исходную A и конечную B версии локального репозитория.' : outgoingSelection.mode === 'working' ? 'Текущие файлы с диска, включая незакоммиченные правки и новые файлы.' : outgoingSelection.mode === 'compare' ? 'Выберите исходную A и конечную B версию локального Git. Коммиты можно оставить пустыми, чтобы использовать вершины веток.' : 'Незакоммиченные изменения не входят в пакет.'}</small></label>{outgoingSelection.mode === 'commit' && <label>Коммит<select value={outgoingSelection.commit ?? ''} onChange={event => { setOutgoingSelection({ mode: 'commit', commit: event.target.value || undefined }); setAnalysis(null); setExportReview(null); setReviewReady(false); setError(''); }}><option value="">Последний в ветке {profile.sources.internal?.branch}</option>{commits.map(commit => <option key={commit.sha} value={commit.sha}>{commit.sha.slice(0, 8)} · {commit.subject ?? commit.date}</option>)}</select></label>}{outgoingSelection.mode === 'compare' && <LocalCompareSource selection={outgoingSelection} branches={localBranches} source={profile.sources.internal!} workingBranch={localGit?.branch ?? undefined} change={(selection: CompareSelection) => { setOutgoingSelection(selection); setAnalysis(null); setExportReview(null); setReviewReady(false); setError(''); }} />}</fieldset><WorkflowActions><Muted style={{ margin: 0, fontSize: 13 }}>Далее — выбор файлов и просмотр отличий.</Muted><Button $primary disabled={locked} onClick={() => void run(compareOutgoing)}>Показать изменения</Button></WorkflowActions></SourceForm>;
+  const workingBranchMismatch = outgoingSelection.mode === 'compare' && outgoingSelection.toWorking && outgoingSelection.toBranch !== localGit?.branch;
+  const sourceControls = direction === 'incoming' ? incomingControls : profile && <SourceForm aria-label="Источник пакета"><fieldset disabled={locked}><label>Источник файлов<select value={outgoingSelection.mode} onChange={event => { const mode = event.target.value; setOutgoingSelection(mode === 'working' ? { mode: 'working' } : mode === 'compare' ? { mode: 'compare', fromBranch: profile.sources.internal?.branch ?? '', toBranch: profile.sources.internal?.branch ?? '' } : { mode: 'commit' }); setAnalysis(null); setExportReview(null); setReviewReady(false); setError(''); }}><option value="commit" disabled={!profile.sources.global}>Из коммита</option><option value="working" disabled={!profile.sources.global}>Из рабочей копии</option><option value="compare">Сравнить две версии Git</option></select><small>{!profile.sources.global ? 'Без удалённого Git выберите исходную A и конечную B версии локального репозитория.' : outgoingSelection.mode === 'working' ? 'Текущие файлы с диска, включая незакоммиченные правки и новые файлы.' : outgoingSelection.mode === 'compare' ? 'Выберите исходную A и конечную B версию локального Git. Коммиты можно оставить пустыми, чтобы использовать вершины веток.' : 'Незакоммиченные изменения не входят в пакет.'}</small></label>{outgoingSelection.mode === 'commit' && <label>Коммит<select value={outgoingSelection.commit ?? ''} onChange={event => { setOutgoingSelection({ mode: 'commit', commit: event.target.value || undefined }); setAnalysis(null); setExportReview(null); setReviewReady(false); setError(''); }}><option value="">Последний в ветке {profile.sources.internal?.branch}</option>{commits.map(commit => <option key={commit.sha} value={commit.sha}>{commit.sha.slice(0, 8)} · {commit.subject ?? commit.date}</option>)}</select></label>}{outgoingSelection.mode === 'compare' && <LocalCompareSource selection={outgoingSelection} branches={localBranches} source={profile.sources.internal!} workingBranch={localGit?.branch ?? undefined} change={(selection: CompareSelection) => { setOutgoingSelection(selection); setAnalysis(null); setExportReview(null); setReviewReady(false); setError(''); }} />}</fieldset><WorkflowActions><Muted role="status" style={{ margin: 0, fontSize: 13 }}>{workingBranchMismatch ? 'Выберите открытую ветку для B или снимите отметку рабочей копии.' : 'Далее — выбор файлов и просмотр отличий.'}</Muted><Button $primary disabled={locked || workingBranchMismatch} onClick={() => void run(compareOutgoing)}>Показать изменения</Button></WorkflowActions></SourceForm>;
   const sourceSummary = direction === 'outgoing' ? outgoingSelection.mode === 'compare' ? `${outgoingSelection.fromBranch}@${outgoingSelection.fromCommit?.slice(0, 8) ?? 'HEAD'} → ${outgoingSelection.toBranch}@${outgoingSelection.toWorking ? 'рабочая копия' : outgoingSelection.toCommit?.slice(0, 8) ?? 'HEAD'}` : `${profile?.sources.internal?.branch} · ${outgoingSelection.mode === 'working' ? 'Рабочая копия' : outgoingSelection.commit ? `Коммит ${outgoingSelection.commit.slice(0, 8)}` : `Последний коммит${analysis ? ` ${analysis.state.slice(0, 8)}` : ''}`}` : profile?.role === 'external' ? 'Выбранный пакет изменений' : `${incomingSelection.branch ?? profile?.sources.global?.branch} · ${{ branch: 'Изменения ветки', branches: 'Две ветки', commit: 'Один коммит', range: 'Два коммита', repositories: 'Репозитории целиком', zero: 'Все файлы удалённого Git' }[incomingSelection.mode]}${incomingSelection.mode === 'branch' || incomingSelection.mode === 'branches' ? ` · ${incomingSelection.baseBranch} → ${incomingSelection.branch}` : incomingSelection.mode === 'range' ? ` · из ${incomingSelection.from?.slice(0, 8) ?? '…'} в ${(incomingSelection.commit ?? commits[0]?.sha)?.slice(0, 8) ?? '…'}` : incomingSelection.mode === 'commit' ? ` · ${(incomingSelection.commit ?? commits[0]?.sha)?.slice(0, 8)}` : ''}`;
   return <><GlobalStyle /><AppearanceStyle $appearance={appearance} /><AppShell version={appVersionLabel(appUpdateState)} direction={step ? direction : undefined} incoming={profile?.role === 'internal' && !profile.pending && profile.sources.internal && profile.sources.global ? () => void run(() => begin('incoming')) : undefined} outgoing={profile?.role === 'internal' && !profile.pending && profile.sources.internal ? () => void run(() => begin('outgoing')) : undefined} appearance={appearance} disabled={locked} toggleTheme={() => { const next = appearance === 'dark' ? 'light' : 'dark'; setAppearance(next); try { localStorage.setItem('reposync-theme', next); } catch { /* optional preference */ } }} repositories={home} settings={() => setAppSettings(true)}>
     {busy && !step && <BusyNotice role="status">{operationLabel}</BusyNotice>}{error && !draft && !step && <Status $error role="alert">{error}</Status>}{notice && <Status role="status">{notice}</Status>}
@@ -314,10 +351,17 @@ export function App(): React.JSX.Element {
         {profile.pending ? <Surface><h2>Пакет ожидает подтверждения</h2><Muted>{profile.pending.partial ? 'Подтвердите применение выбранных файлов в другом репозитории. Подтверждение завершает ожидание передачи.' : 'Подтверждайте полный пакет после применения всех его операций. Если применили только часть, отмените ожидание, чтобы сохранить прежнее общее состояние.'}</Muted>{profile.pending.paths.map(file => <p key={file}><code>{file}</code></p>)}<Row><Button $primary disabled={locked} onClick={() => void run(async () => { setSettings(await api.confirmTransfer(profile.id)); setNotice(profile.pending?.partial ? 'Передача выбранных файлов подтверждена.' : 'Применение подтверждено. Состояние синхронизации обновлено.'); })}>Подтвердить применение</Button><Button disabled={locked} onClick={() => void run(async () => { setSettings(await api.discardPending(profile.id)); setNotice('Ожидание отменено. Файлы пакета сохранены на диске.'); })}>Отменить ожидание</Button></Row></Surface> : profile.role === 'internal' ? <Surface style={{ padding: 36 }}><h2>Синхронизация</h2><div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 48px minmax(0, 1fr)', gap: 24, margin: '32px 0' }}><div><Badge>Удалённый Git</Badge><Muted><code>{profile.sources.global?.location ?? 'Удалённый Git не подключён'}</code><br />{profile.sources.global?.branch}</Muted><p>{!profile.sources.global ? 'Получение изменений станет доступно после подключения удалённого Git.' : status.incoming === undefined ? 'Сравните ветку с её основой' : `Изменено файлов: ${status.incoming}`}</p><Button $primary disabled={locked || !profile.sources.global || !profile.sources.internal} onClick={() => void run(() => begin('incoming'))}><Icon name="import" />Получить изменения из Git</Button></div><div style={{ alignSelf: 'center', color: 'var(--muted)' }}><Icon name="sync" /></div><div><Badge>Локальный репозиторий</Badge><Muted><code>{profile.sources.internal?.location}</code><br />{profile.sources.internal?.branch}</Muted><p>{status.outgoing === undefined ? 'Изменения ещё не проверены' : `Изменено файлов: ${status.outgoing}`}</p><Button disabled={locked || !profile.sources.internal} onClick={() => void run(() => begin('outgoing'))}><Icon name="arrow" />Подготовить пакет</Button></div></div><Row style={{ justifyContent: 'space-between' }}><small>Последняя синхронизация: {syncDate(profile.syncedAt)}</small>{profile.sources.global && <Button disabled={locked} onClick={() => void run(() => refresh(profile))}>Посчитать исходящие изменения</Button>}</Row><details style={{ marginTop: 20 }}><summary>Подробности</summary><p><code>{profile.baseline?.state ?? 'Состояние синхронизации ещё не сохранено'}</code></p><small>Файлов в общем состоянии: {profile.baseline?.files.length ?? 0}.</small></details></Surface> : <EmptyState title="Пакет изменений"><Muted>Выберите любую часть пакета .md. Все части должны лежать в одной папке с исходными именами. Перед применением вы увидите изменения.</Muted><Button $primary disabled={locked || !profile.sources.internal} onClick={() => void run(() => importPackage())}><Icon name="import" />Выбрать пакет</Button></EmptyState>}
       </> : <>
 
-        <SyncWorkflow localProblem={!!localError || !!localGit?.issue} operationLabel={operationLabel} sourceSummary={sourceSummary} localBranchControl={syncBranchControl} includeImages={includeImages} toggleImages={toggleImages} failedPath={failedPath} workingSource={outgoingSelection.mode === 'working' || (outgoingSelection.mode === 'compare' && !!outgoingSelection.toWorking)} overwriteConfirmed={overwriteToken === importPreview?.token} confirmOverwrite={checked => setOverwriteToken(checked ? importPreview?.token ?? '' : '')} fileFilters={fileFilters} redactedIds={redactedIds} reviewFindings={exportReview?.originalFindings} reviewReady={direction === 'incoming' || reviewReady} localStatus={localStatus} sourceControls={sourceControls} profile={profile} settings={settings} direction={direction} step={step} analysis={analysis ? { ...analysis, ...exportReview, entries: comparison?.entries ?? analysis.entries} : null} importPreview={importPreview} comparison={comparison} kept={kept} override={override} exported={exported} busy={busy} locked={locked} error={error} retryComparison={step === 'source' && direction === 'incoming' && profile.role === 'internal' && (incomingSelection.mode === 'range' || incomingSelection.mode === 'commit') ? undefined : () => void run(async () => { if (profile.role === 'external') return importPackage(); if (step === 'loading' && packageFile.current) { const files = packageFile.current; const result = await api.loadPackage(files, profile.id); setPackageComparison(result); setSelectedIncomingPaths(selectedIncomingPaths.filter(path => result.entries.some(entry => entry.path === path && !entry.excludedBy))); setStep('compare'); return; } if (direction === 'incoming') return step === 'loading' ? begin('incoming') : compareIncoming(incomingSelection); return step === 'loading' ? begin(direction, profile, outgoingSelection) : compareOutgoing(); })} pending={pending} setPreviewBusy={setPreviewBusy} setStep={setStep} setOverride={setOverride} close={() => { reset(); void run(() => readLocal(profile)); }} decide={decideFindings} showFinding={showFinding} selectedIncomingPaths={selectedIncomingPaths} onSelectedIncomingPathsChange={changePaths} toggleReviewPath={toggleReviewPath} checkSelection={applyClean => void run(() => checkSelection(applyClean))}
+        <SyncWorkflow localProblem={!!localError || !!localGit?.issue} operationLabel={operationLabel} sourceSummary={sourceSummary} localBranchControl={syncBranchControl} includeImages={includeImages} toggleImages={toggleImages} failedPath={failedPath} workingSource={outgoingSelection.mode === 'working' || (outgoingSelection.mode === 'compare' && !!outgoingSelection.toWorking)} overwriteConfirmed={overwriteToken === importPreview?.token} confirmOverwrite={checked => setOverwriteToken(checked ? importPreview?.token ?? '' : '')} fileFilters={fileFilters} redactedIds={[...redactedIds, ...automaticMaskIds]} automaticMaskIds={automaticMaskIds} reviewFindings={exportReview?.originalFindings} reviewReady={direction === 'incoming' || reviewReady} localStatus={localStatus} sourceControls={sourceControls} profile={profile} settings={settings} direction={direction} step={step} analysis={analysis ? { ...analysis, ...exportReview, entries: comparison?.entries ?? analysis.entries} : null} importPreview={importPreview} comparison={comparison} kept={kept} override={override} exported={exported} busy={busy} locked={locked} error={error} retryComparison={step === 'source' && direction === 'incoming' && (incomingSelection.mode === 'range' || incomingSelection.mode === 'commit') ? undefined : () => void run(retryComparison)} choosePackage={() => void run(() => importPackage())} pending={pending} setPreviewBusy={setPreviewBusy} setStep={setStep} setOverride={setOverride} close={() => { reset(); void run(() => readLocal(profile)); }} decide={decideFindings} showFinding={showFinding} selectedIncomingPaths={selectedIncomingPaths} onSelectedIncomingPathsChange={changePaths} toggleReviewPath={toggleReviewPath} checkSelection={applyClean => void run(() => checkSelection(applyClean))}
           resolveConflict={(name, accept) => void run(() => resolveConflicts([name], accept))} acceptAllConflicts={() => void run(() => resolveConflicts(importPreview?.conflicts?.map(conflict => conflict.path) ?? [], true))}
           chooseOutput={() => void run(async () => { const directory = await api.chooseDirectory(); if (directory) setSettings(await api.setOutputDirectory(directory)); })}
-          exportPackage={() => { if (analysis && reviewReady) void run(async () => { setOperationLabel('Запись частей пакета…'); setExported(await api.exportPackage(analysis.token, kept.filter(id => exportReview?.findings.some(finding => finding.id === id)), override)); setSettings(await api.settings()); setStep('done'); }); }}
+          exportPackage={() => { if (analysis && reviewReady) void run(async () => {
+            setOperationLabel('Запись частей пакета…');
+            const selectedPaths = new Set(selectedIncomingPaths);
+            const findings = [...(exportReview?.originalFindings ?? []), ...(exportReview?.findings ?? [])];
+            const activeIds = new Set(findings.filter(finding => selectedPaths.has(finding.path)).map(finding => finding.id));
+            setExported(await api.exportPackage(analysis.token, kept.filter(id => activeIds.has(id)), override));
+            setSettings(await api.settings()); setStep('done');
+          }); }}
           apply={() => { if (importPreview) void run(() => applyPreview(importPreview, overwriteToken === importPreview.token)); }}
           restore={() => void run(() => openBackups(profile))} openRepository={() => void run(() => api.openRepository(profile.id))} openOutputDirectory={() => void run(() => api.openOutputDirectory())} />
       </>}

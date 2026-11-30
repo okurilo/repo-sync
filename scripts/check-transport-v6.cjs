@@ -42,6 +42,50 @@ async function damaged(root, transport, mutate, name) {
   const file = path.join(root, `bad-${name}.md`); await fs.writeFile(file, envelope(packed, 6, transport.packageId));
   await assert.rejects(loadTransport(file)); checks++;
 }
+async function checkMarkdownAttachmentSelection(root) {
+  for (const version of [2, 5, 6, 7]) {
+    const dir = path.join(root, `markdown-attachment-${version}`);
+    await fs.mkdir(dir);
+    const original = Buffer.from([0, 255, 1]);
+    const target = version === 5 ? 'attachment.MD' : 'attachment.md';
+    const large = contents.get('unicode.ts');
+    const records = [
+      { path: 'large.txt', operation: 'ADD', mode: 0o644, size: large.length, afterSha256: hash(large), ...encode(large) },
+      { path: target, operation: 'ADD', mode: 0o644, size: binary.length, afterSha256: hash(binary), ...encode(binary) }
+    ];
+    if (version === 7) Object.assign(records[1], { operation: 'REPLACE', beforeMode: 0o644, beforeSha256: hash(original), mergeBase: { size: original.length, sha256: hash(original), mode: 0o644, ...encode(original) } });
+    const transport = {
+      ...make(version), records, files: records.map(record => ({ path: record.path, mode: record.mode, size: record.size, sha256: record.afterSha256 })),
+      ...(version === 2 ? { packageType: 'snapshot', sourceState: null } : {})
+    };
+    const artifacts = exportArtifacts(transport, 4096);
+    const parts = []; const attachments = [];
+    for (const artifact of artifacts) {
+      const filename = path.join(dir, artifact.name);
+      await fs.writeFile(filename, artifact.bytes);
+      (/\.part\d+\.md$/.test(artifact.name) ? parts : attachments).push(filename);
+    }
+    check(parts.length > 1 && attachments.length === (version === 7 ? 2 : 1), `v${version} generated multipart Markdown attachment fixture`);
+    for (const paths of [[...attachments, ...parts], [...parts, ...attachments], [parts[1], ...attachments]]) {
+      const loaded = await loadTransport(paths);
+      const record = loaded.records.find(record => record.path === target);
+      check(record && decode(record).equals(binary), `v${version} mixed selection preserves attachment bytes`);
+      check(loaded.records.length === 2, `v${version} mixed selection loads the full document`);
+      if (version === 7) check(decode(record.mergeBase).equals(original), 'v7 mixed selection preserves the original binary version');
+    }
+    const unrelated = path.join(dir, 'unrelated.md'); await fs.writeFile(unrelated, 'Обычный Markdown');
+    await assert.rejects(loadTransport([parts[0], unrelated]), /не похож на пакет/); checks++;
+    const unlisted = path.join(dir, `${transport.packageId}.binary999.md`); await fs.writeFile(unlisted, binary);
+    await assert.rejects(loadTransport([parts[0], unlisted]), /вложение, которого нет/i); checks++;
+    const otherDirectory = path.join(root, path.basename(attachments[0])); await fs.writeFile(otherDirectory, binary);
+    await assert.rejects(loadTransport([parts[0], otherDirectory]), /вложение, которого нет/i); checks++;
+    const foreign = exportArtifacts({ ...transport, packageId: crypto.randomUUID() }, 4096)[0];
+    const foreignPath = path.join(dir, foreign.name); await fs.writeFile(foreignPath, foreign.bytes);
+    await assert.rejects(loadTransport([parts[0], foreignPath]), /части разных пакетов/i); checks++;
+    await fs.writeFile(attachments.at(-1), Buffer.from([0, 255, 13, 10, 2]));
+    await assert.rejects(loadTransport([...attachments, ...parts]), /вложение повреждено/i); checks++;
+  }
+}
 async function apply(root, files, full, images) {
   const local = path.join(root, `receiving-${full}-${images}`); await fs.mkdir(local);
   const git = args => execFileSync('git', args, { cwd: local, stdio: 'pipe' }); git(['init', '-b', 'main']);
@@ -80,6 +124,7 @@ async function apply(root, files, full, images) {
       const selected = await loadTransport(files[0]); check(selected.records.length === loaded.records.length, 'automatic sibling discovery');
     }
     await apply(root, fullFiles, true, true);
+    await checkMarkdownAttachmentSelection(root);
     const absent = await save(path.join(root, 'absent'), transport, 'compact', false);
     const partial = await loadTransport(absent); check(partial.unavailablePaths.join(',') === 'added.png,new.png', 'missing attachments enumerated');
     check(!partial.records.some(r => r.operation === 'RENAME'), 'missing rename omitted wholly');

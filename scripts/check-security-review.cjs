@@ -35,6 +35,14 @@ function button(node, exact) { let found; walk(node, item => { if (item.type?.di
   button(view, 'Заменить нерешённые на * · 1').props.onClick(); assert.equal(JSON.stringify(actions.pop()), JSON.stringify([['replaceable'], 'mask']));
   view = render({ ...props, redactedIds: ['replaceable'], kept: ['already-kept'] });
   assert.equal(states[2], 'src/a.txt', 'rerender preserves the selected file');
+  view = render({ ...props, redactedIds: ['replaceable'], automaticMaskIds: ['replaceable'] });
+  let covered;
+  walk(view, node => { if (node.type === 'select' && node.props?.['aria-label']?.endsWith('Email')) covered = node; });
+  assert(covered?.props.disabled && allText(covered).includes('Перекрыто другой заменой'));
+  const renamed = { ...analysis, entries: analysis.entries.map(entry => entry.path === 'src/a.txt' ? { ...entry, operation: 'RENAME' } : entry) };
+  view = render({ ...props, analysis: { ...renamed, findings: renamed.findings.map(finding => ({ ...finding, canReplace: false })) } });
+  assert(allText(view).includes('Переименование переносится целиком.'));
+  assert(button(view, 'Заменить нерешённые на * · 0').props.disabled);
   states[2] = 'src/clean.ts';
   const cleanView = render({ ...props, redactedIds: ['replaceable'], kept: ['already-kept'] });
   assert(allText(cleanView).includes('Автоматическая проверка может пропустить'), 'clean file has explicit review guidance');
@@ -63,6 +71,11 @@ function button(node, exact) { let found; walk(node, item => { if (item.type?.di
   view = render(navigation);
   button(view, 'Заменить нерешённые на * · 1').props.onClick();
   assert.equal(states[2], 'first.txt', 'mask does not automatically navigate');
+  states[0] = '';
+  states[1] = true;
+  text = allText(render(navigation));
+  assert(text.includes('first.txt') && text.includes('last.txt'), 'unresolved filter keeps the included files that need a decision');
+  assert(!text.includes('omitted.txt') && !text.includes('blocked.txt'), 'unresolved filter hides files omitted from the package');
   states.length = 0;
   const many = Array.from({ length: 1005 }, (_, index) => ({ path: `file-${index}.txt`, operation: 'ADD' }));
   const large = render({ ...props, analysis: { entries: many, findings: [] }, selectedPaths: [], kept: [] });

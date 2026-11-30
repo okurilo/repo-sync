@@ -30,9 +30,10 @@ export function findingLocation(record: RecordData, payloadLine: number, payload
 export function scan(records: RecordData[], local: boolean): PrivateFinding[] {
   const findings: PrivateFinding[] = [];
   for (const record of records) {
-    if (record.operation === 'DELETE' || record.operation === 'RENAME') continue;
+    if (record.operation === 'DELETE') continue;
     const bytes = decode(record);
     const text = bytes.toString('utf8');
+    const canReplace = local && record.encoding === 'RAW' && record.operation !== 'RENAME';
     const sensitiveFile = /(?:^|\/)\.env(?:\.|$)|\.(?:pem|key)$/i.test(record.path);
     if (sensitiveFile) findings.push({ public: { id: sha256(`${record.path}:sensitive-file`).slice(0, 20), path: record.path, line: 1, preview: 'Имя файла с возможными данными доступа', context: { before: '', match: record.path, after: '', location: 'Проверка по имени или расширению файла: .env, .pem, .key' }, reason: 'Файл может содержать данные доступа', severity: 'block', replacement: '', canReplace: false }, value: '', offset: 0 });
     const firstFinding = findings.length;
@@ -46,7 +47,7 @@ export function scan(records: RecordData[], local: boolean): PrivateFinding[] {
         const context = /(?:mock|mocks|fixtures|test-data|seed|demo)(?:\/|$)/i.test(record.path) ? ' · контекст тестовых данных' : '';
         findings.push({ public: { id: sha256(`${record.path}:${offset}:${rule.reason}:${value}`).slice(0, 20), path: record.path, line,
           preview: value.slice(0, 160), reason: rule.reason + context,
-          severity: rule.severity, replacement: rule.replacement, canReplace: local && value.length > 0 }, value, offset });
+          severity: rule.severity, replacement: rule.replacement, canReplace }, value, offset });
         if (findings.length >= 10_000) throw new Error('Найдено 10 000 совпадений. Исключите часть файлов и повторите проверку.');
       }
     }
