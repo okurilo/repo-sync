@@ -28,7 +28,7 @@ async function incoming() {
   await finish('branchContext', { branches: ['main','feature'], defaultBranch: 'main' });
   assert.equal(props().step, 'source'); assert.equal(queue.length, 0, 'no automatic incoming analysis');
 }
-async function compare() { props().sourceControls.props.compare({mode:'branch',branch:'feature',baseBranch:'main'}); await finish('analyze', analysis); assert.equal(props().step, 'compare'); }
+async function compare(result = analysis) { props().sourceControls.props.compare({mode:'branch',branch:'feature',baseBranch:'main'}); await finish('analyze', result); assert.equal(props().step, 'compare'); }
 (async () => {
   await incoming();
   props().sourceControls.props.change({mode:'branches',branch:'main',baseBranch:'feature'}); await tick(); assert.equal(queue.length, 0, 'changing mode does not analyze');
@@ -471,5 +471,46 @@ async function compare() { props().sourceControls.props.compare({mode:'branch',b
   assert.equal(props().importPreview, null);
   assert(!button(view({}), 'Проверить и применить').props.disabled, 'explicitly recalculating restores quick apply with the saved filters');
   assert.equal(queue.length, 0, 'recovering from a filter save failure never writes files');
-  console.log('PASS: explicit sources, local-only A/B mode, completion folder routing, no automatic analysis, back/selection/consent, single-flight, local blocker, apply, review/scan failure, filter save failure, export and retry');
+
+  const maskModule = { exports: {} };
+  const maskState = [];
+  let maskIndex = 0;
+  let maskInputFocused = false;
+  const maskCode = ts.transpileModule(fs.readFileSync('src/renderer/features/FileFilters.tsx', 'utf8'), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } }).outputText;
+  vm.runInNewContext(maskCode, { exports: maskModule.exports, require(name) {
+    if (name === 'react') return { useId: () => 'mask', useRef: current => ({ current }), useState(initial) {
+      const index = maskIndex++;
+      if (!(index in maskState)) maskState[index] = initial;
+      return [maskState[index], value => { maskState[index] = value; }];
+    } };
+    if (name === '../../shared/fileRules') return require('../dist/main/shared/fileRules.js');
+    if (name === 'react/jsx-runtime' || name === 'styled-components') return require(name);
+    return new Proxy({}, { get: (_, key) => component(key) });
+  } });
+  function maskView(editorProps) {
+    maskIndex = 0;
+    const node = maskModule.exports.FileFilters(editorProps);
+    const [textarea] = options(node, 'textarea');
+    textarea.ref.current = { focus() { maskInputFocused = true; } };
+    return node;
+  }
+  for (const scope of ['project', 'global']) {
+    maskState.length = 0;
+    await incoming(); await compare({ ...analysis, token: `invalid-mask-${scope}` });
+    if (scope === 'global') find(render(), 'AppShell').props.settings();
+    const editorProps = (scope === 'global' ? find(render(), 'FileFilters') : props().fileFilters).props;
+    options(maskView(editorProps), 'textarea')[0].props.onChange({ target: { value: 'src\\code.ts' } });
+    options(maskView(editorProps), 'form')[0].props.onSubmit({ preventDefault() {} });
+    assert(!button(view({}), 'Проверить и применить').props.disabled, 'an invalid draft alone does not block quick apply');
+    button(maskView(editorProps), 'Сохранить маски').props.onClick();
+    await tick();
+    assert.equal(queue.length, 0, 'local validation must reject the save without IPC');
+    assert(button(view({}), 'Проверить и применить').props.disabled, `invalid ${scope} save blocks quick apply`);
+    maskInputFocused = false;
+    button(maskView(editorProps), 'Отменить изменения').props.onClick();
+    assert(maskInputFocused, 'cancelling the draft restores focus to the retained textarea');
+    assert.equal(options(maskView(editorProps), 'textarea')[0].props.value, '');
+    if (scope === 'global') find(render(), 'Dialog').props.onClose();
+  }
+  console.log('PASS: explicit sources, local-only A/B mode, completion folder routing, no automatic analysis, back/selection/consent, single-flight, local blocker, apply, review/scan failure, filter save failure, invalid mask and draft focus, export and retry');
 })().catch(error => { console.error(error); process.exitCode = 1; });

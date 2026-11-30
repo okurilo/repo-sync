@@ -295,12 +295,13 @@ export function App(): React.JSX.Element {
   const workflowError = error || (filterSaveBlocked ? 'Маски не сохранены. Повторите сохранение масок или сравнение.' : '');
   const retryReview = !filterSaveBlocked && direction === 'outgoing' && analysis && !reviewReady && (step === 'security' || step === 'apply')
     ? () => updateReview(selectedIncomingPaths, redactedIds) : undefined;
+  const blockFilterSave = (): void => setFailedFilterSaveToken(filterComparisonToken);
   async function saveFileFilters(global: string[] | null, filters?: ProjectFilters): Promise<void> {
     const failure = await run(async () => {
       setOperationLabel('Сохранение файловых масок…');
       try { setSettings(await api.saveFilters(global, filters ? profile?.id : undefined, filters)); }
       catch (cause) {
-        setFailedFilterSaveToken(filterComparisonToken);
+        blockFilterSave();
         return cause instanceof Error ? cause : new Error('Не удалось сохранить маски.');
       }
       setFailedFilterSaveToken(undefined);
@@ -314,7 +315,7 @@ export function App(): React.JSX.Element {
     });
     if (failure) throw failure;
   }
-  const fileFilters = settings && profile ? <FileFilters key={`${profile.id}:${JSON.stringify(settings.globalExclusions)}:${JSON.stringify(profile.filters)}`} settings={settings} profile={profile} busy={locked} save={saveFileFilters} /> : null;
+  const fileFilters = settings && profile ? <FileFilters key={`${profile.id}:${JSON.stringify(settings.globalExclusions)}:${JSON.stringify(profile.filters)}`} settings={settings} profile={profile} busy={locked} save={saveFileFilters} onSaveRejected={blockFilterSave} /> : null;
   function showFinding(finding: Finding): void { if (analysis) void run(() => api.openFinding(analysis.token, finding.id)); }
   async function switchSyncBranch(branch?: string): Promise<void> {
     if (!profile) return;
@@ -452,7 +453,7 @@ export function App(): React.JSX.Element {
     <DialogBody>
       <AppUpdate state={appUpdateState} branch={updateBranch} change={setUpdateBranch} checked={setAppUpdateState} busy={locked || !!step} run={operation => { setOperationLabel('Обновление приложения…'); void run(operation); }} />
       {error && <Status $error role="alert">{error}</Status>}
-      {settings && <FileFilters key={JSON.stringify(settings.globalExclusions)} settings={settings} busy={locked} save={saveFileFilters} />}
+      {settings && <FileFilters key={JSON.stringify(settings.globalExclusions)} settings={settings} busy={locked} save={saveFileFilters} onSaveRejected={blockFilterSave} />}
       <h3>Папка для пакетов</h3><code>{settings?.outputDirectory || 'Не выбрана'}</code>
       <Button disabled={locked || !!step} onClick={() => void run(async () => { const directory = await api.chooseDirectory(); if (directory) setSettings(await api.setOutputDirectory(directory)); })}>Выбрать папку</Button>
       <Muted>RepoSync работает локально, без телеметрии. Тип профиля — локальный или удалённый — задаётся для каждого репозитория.</Muted>

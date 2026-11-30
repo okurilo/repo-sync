@@ -5,7 +5,13 @@ import type { Profile, ProjectFilters, Settings } from '../../shared/types';
 import { Icon } from '../Appearance';
 import { Button, Row } from '../ui/components';
 
-interface Props { settings: Settings; profile?: Profile; busy: boolean; save: (global: string[] | null, filters?: ProjectFilters) => Promise<void> }
+interface Props {
+  settings: Settings;
+  profile?: Profile;
+  busy: boolean;
+  save: (global: string[] | null, filters?: ProjectFilters) => Promise<void>;
+  onSaveRejected: () => void;
+}
 interface DraftIssue { field: 'add' | 'edit' | 'save'; message: string }
 
 const Editor = styled('section')({
@@ -24,7 +30,7 @@ const RuleRow = styled('li')({
   '& > code, & > input': { flex: '1 1 180px', minWidth: 0 }, '& button': { background: 'transparent' },
 });
 
-export function FileFilters({ settings, profile, busy, save }: Props): React.JSX.Element {
+export function FileFilters({ settings, profile, busy, save, onSaveRejected }: Props): React.JSX.Element {
   const original = [...new Set(profile ? profile.filters?.extra ?? profile.exclusions : settings.globalExclusions)];
   const originalDisabled = profile?.filters?.disabled ?? [];
   const inherited = settings.globalExclusions;
@@ -82,13 +88,13 @@ export function FileFilters({ settings, profile, busy, save }: Props): React.JSX
     setRules(next); setEdit(null); setIssue(null); addField.current?.focus();
   }
   function resetDraft(nextRules: string[], nextDisabled: string[]): void {
+    addField.current?.focus();
     setRules(nextRules); setDisabled(nextDisabled); setInput(''); setBulk(false); setEdit(null); setIssue(null);
   }
   async function apply(): Promise<void> {
     const edited = edit ? revise(rules, edit.value, edit.rule) : rules;
-    if (!edited) return;
-    const next = rulesWithInput(edited);
-    if (!next) return;
+    const next = edited && rulesWithInput(edited);
+    if (!next) { onSaveRejected(); return; }
     if (!inheritanceChanged && JSON.stringify(next) === JSON.stringify(original)) {
       resetDraft(original, originalDisabled);
       return;
