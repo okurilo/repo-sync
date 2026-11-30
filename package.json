@@ -1,6 +1,6 @@
 {
   "name": "reposync",
-  "version": "1.0.35",
+  "version": "1.0.36",
   "private": true,
   "description": "Приложение для синхронизации Git-репозиториев",
   "author": "RepoSync",
