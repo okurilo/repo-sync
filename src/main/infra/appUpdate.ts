@@ -53,13 +53,15 @@ export async function updateTools(signal?: AbortSignal): Promise<{ node: string;
   }
   throw new Error('RepoSync не удалось найти Node.js или npm для сборки. Если они установлены, закройте приложение и запустите его из терминала, где работают node и npm.');
 }
-export async function updateManifest(root: string, platform: NodeJS.Platform = process.platform): Promise<{ script: string; product: string }> {
+export async function updateManifest(root: string, platform: NodeJS.Platform = process.platform): Promise<{ script: string; product: string; hasMacSigner: boolean }> {
   const raw = object(JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8')));
   const build = object(raw.build); const scripts = object(raw.scripts);
   if (raw.name !== 'reposync' || build.appId !== 'local.reposync.desktop') throw new Error('Выберите папку исходников RepoSync, а не переносимый проект.');
   const script = [platform === 'win32' ? 'dist:win' : 'dist:mac', 'dist'].find(name => typeof scripts[name] === 'string' && /\belectron-builder\b/.test(String(scripts[name])));
   if (!script) throw new Error('В этой ветке нет сценария сборки приложения для этой ОС в package.json.');
-  return { script, product: string(build.productName, 100) };
+  const mac = platform === 'darwin' && build.mac != null ? object(build.mac) : {};
+  const hasMacSigner = [build.cscLink, mac.cscLink, mac.identity, mac.sign].some(value => typeof value === 'string' && value.trim() !== '');
+  return { script, product: string(build.productName, 100), hasMacSigner };
 }
 export const appInstallScript = `
 const fs=require('node:fs/promises'),cp=require('node:child_process');
@@ -165,6 +167,7 @@ export class AppUpdater {
     if (this.state.phase !== 'idle' || !this.state.branches.includes(branch)) throw new Error('Проверьте обновление и выберите ветку.');
     if (!this.state.installedCommit || !this.state.heads?.[branch] || this.state.heads[branch] === this.state.installedCommit) throw new Error('Для выбранной ветки нет доступного обновления.');
     this.stopping = false; this.abort = new AbortController(); this.state.phase = 'building'; this.state.error = undefined;
+    let staging: string | undefined;
     try {
       this.state.message = 'Проверка исходников…';
       if (!sameUpdatePath(await realpath(this.root), this.root)) throw new Error('Папка исходников изменилась. Выберите её заново.');
@@ -179,6 +182,9 @@ export class AppUpdater {
       const existing = (await this.repo(['branch', '--list', '--format=%(refname:short)', branch])).length;
       await this.repo(existing ? ['switch', '--', branch] : ['switch', '--track', '-c', branch, `origin/${branch}`]); this.check();
       this.state.branch = branch; await this.repo(['pull', '--ff-only', '--no-rebase', '--no-autostash', 'origin', branch]); this.check();
+      const head = (await this.repo(['rev-parse', '--verify', 'HEAD'])).toString().trim();
+      const fetched = (await this.repo(['rev-parse', '--verify', 'FETCH_HEAD'])).toString().trim();
+      if (head !== fetched) throw new Error('Локальная ветка отличается от удалённой после обновления. Сохраните локальные коммиты в отдельной ветке и повторите проверку.');
       const manifest = await updateManifest(this.root);
       if (manifest.product !== 'RepoSync') throw new Error('Сборка должна создавать приложение RepoSync.');
       await lstat(path.join(this.root, 'package-lock.json'));
@@ -186,23 +192,34 @@ export class AppUpdater {
       this.state.command = `npm run ${manifest.script}`;
       await this.command(tools.node, [tools.npm, 'ci'], tools.env, 'Установка зависимостей…');
       await this.command(tools.node, [path.join(this.root, 'node_modules/electron/install.js')], tools.env, 'Подготовка Electron…');
-      await this.command(tools.node, [tools.npm, 'run', manifest.script, '--', process.platform === 'win32' ? '--win' : '--mac', `--${process.arch}`, `--config.directories.output=${output}`, `--config.electronDist=${path.join(this.root, 'node_modules/electron/dist')}`], tools.env, 'Сборка новой версии…');
+      const configuredSigner = manifest.hasMacSigner || [tools.env.CSC_NAME, tools.env.CSC_LINK, tools.env.CSC_KEYCHAIN].some(value => !!value?.trim());
+      const localSigning = process.platform === 'darwin' && !configuredSigner ? ['--config.mac.identity=-', '--config.mac.hardenedRuntime=false', '--config.mac.notarize=false'] : [];
+      await this.command(tools.node, [tools.npm, 'run', manifest.script, '--', process.platform === 'win32' ? '--win' : '--mac', `--${process.arch}`, `--config.directories.output=${output}`, `--config.electronDist=${path.join(this.root, 'node_modules/electron/dist')}`, ...localSigning], tools.env, 'Сборка новой версии…');
       this.check();
       const built = process.platform === 'win32' ? path.join(output, process.arch === 'x64' ? 'win-unpacked' : `win-${process.arch}-unpacked`) : path.join(output, `mac${process.arch === 'arm64' ? '-arm64' : ''}`, 'RepoSync.app');
       const executableName = process.platform === 'win32' ? 'RepoSync.exe' : 'Contents/MacOS/RepoSync';
       await lstat(path.join(built, executableName));
       if ((await lstat(this.target)).isSymbolicLink() || !await executable(path.join(this.target, executableName))) throw new Error('Не удалось определить установленное приложение для замены.');
       const incoming = `${this.target}.incoming-${randomUUID()}`; const backup = `${this.target}.previous-${randomUUID()}`;
+      staging = incoming;
       this.state.message = 'Подготовка перезапуска…';
       if (process.platform === 'win32') { await cp(built, incoming, { recursive: true, errorOnExist: true, force: false }); try { await copyFile(path.join(this.target, 'Uninstall RepoSync.exe'), path.join(incoming, 'Uninstall RepoSync.exe')); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; } }
-      else await this.command('/usr/bin/ditto', [built, incoming], tools.env, 'Подготовка перезапуска…'); this.check();
+      else {
+        await this.command('/usr/bin/ditto', [built, incoming], tools.env, 'Подготовка перезапуска…');
+        await this.command('/usr/bin/codesign', ['--verify', '--deep', '--strict', incoming], tools.env, 'Проверка подписи новой версии', 30_000);
+      }
+      this.check();
       const job = path.join(output, 'install.cjs'); const report = path.join(output, 'install-result.txt'); await writeFile(job, appInstallScript, { mode: 0o600 });
       const child = spawn(tools.node, [job, String(process.pid), this.target, incoming, backup, report, executableName], { detached: true, stdio: 'ignore', env: tools.env });
       await new Promise<void>((resolve, reject) => { child.once('spawn', resolve); child.once('error', () => reject(new Error('Не удалось запустить установку; текущая версия сохранена.'))); }); child.unref();
       this.stopProcess = () => { child.kill('SIGKILL'); };
       for (let n = 0; n < 50; n++) { try { await lstat(`${report}.ready`); break; } catch { if (n === 49) throw new Error('Установщик не готов. Текущая версия сохранена.'); await new Promise(resolve => setTimeout(resolve, 100)); } }
-      this.check(); this.stopProcess = undefined;
+      this.check(); this.stopProcess = undefined; staging = undefined;
       this.state.phase = 'restarting'; this.state.message = 'Перезапуск RepoSync…'; this.quit();
-    } catch (error) { this.stopProcess?.(); this.stopProcess = undefined; this.state.phase = 'error'; this.state.error = error instanceof Error ? error.message : 'Обновление не завершено.'; throw error; }
+    } catch (error) {
+      this.stopProcess?.(); this.stopProcess = undefined;
+      if (staging) await rm(staging, { recursive: true, force: true }).catch(() => { /* Установленная копия находится по отдельному пути. */ });
+      this.state.phase = 'error'; this.state.error = error instanceof Error ? error.message : 'Обновление не завершено.'; throw error;
+    }
   }
 }

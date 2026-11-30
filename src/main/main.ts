@@ -60,7 +60,7 @@ async function start(): Promise<void> {
           const settings = store.get();
           if (args[0] !== null) { settings.globalExclusions = parseRules(args[0]); for (const profile of settings.profiles) profile.lastAction = { type: 'Общие фильтры', at: new Date().toISOString() }; }
           if (args[1] !== undefined) { const profile = settings.profiles.find(item => item.id === string(args[1], 36)); if (!profile) throw new Error('Профиль не найден'); profile.filters = parseFilters(args[2]); profile.lastAction = { type: 'Настройки фильтров', at: new Date().toISOString() }; }
-          engine.invalidate(); value = await store.save(settings); break;
+          value = await store.save(settings); engine.invalidate(); break;
         }
         case 'refreshProject': {
           const profile = store.get().profiles.find(item => item.id === string(args[0], 36)); if (!profile) throw new Error('Профиль не найден');
@@ -78,7 +78,7 @@ async function start(): Promise<void> {
           if (existing?.pending) throw new Error('Сначала подтвердите применение созданного пакета или отмените ожидание.');
           if (existing) settings.profiles = settings.profiles.map(p => p.id === id ? profile : p);
           else { if (settings.profiles.length >= 100) throw new Error('Можно добавить не более 100 репозиториев.'); settings.profiles.push(profile); }
-          profile.lastAction = { type: 'Настройки проекта', at: new Date().toISOString() }; engine.invalidate(); value = await store.save(settings); break;
+          profile.lastAction = { type: 'Настройки проекта', at: new Date().toISOString() }; value = await store.save(settings); engine.invalidate(); break;
         }
         case 'deleteProfile': {
           const settings = store.get();
@@ -86,7 +86,7 @@ async function start(): Promise<void> {
           const confirmation = await dialog.showMessageBox(window, { type: 'warning', message: 'Удалить профиль синхронизации?',
             detail: 'Настройки синхронизации, общее состояние и ожидание подтверждения будут удалены. Файлы репозитория, пакеты и резервные копии останутся на компьютере.',
             buttons: ['Отмена', 'Удалить профиль'], defaultId: 0, cancelId: 0 });
-          if (confirmation.response === 1) { settings.profiles = settings.profiles.filter(p => p.id !== id); engine.invalidate(); value = await store.save(settings); }
+          if (confirmation.response === 1) { settings.profiles = settings.profiles.filter(p => p.id !== id); value = await store.save(settings); engine.invalidate(); }
           else value = settings;
           break;
         }

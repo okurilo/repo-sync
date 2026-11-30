@@ -1,11 +1,28 @@
 // Exercise the per-file security review with real component output and controlled state.
 const fs = require('node:fs'); const vm = require('node:vm'); const assert = require('node:assert/strict'); const ts = require('typescript'); const React = require('react');
+const { MAX_FINDINGS, scan } = require('../dist/main/main/security.js');
 const securityReviewSource = fs.readFileSync('src/renderer/features/SecurityReview.tsx', 'utf8'); const workflowSource = fs.readFileSync('src/renderer/features/SyncWorkflow.tsx', 'utf8');
 const mainSource = fs.readFileSync('src/main/main.ts', 'utf8');
 assert(!/position:\s*['"]sticky['"]/.test(securityReviewSource), 'review summary must not create a second sticky footer inside its bounded workspace');
 assert(/ReviewActionBar = styled\(ActionBar\)\(\{ position: 'fixed'/.test(workflowSource) && workflowSource.includes('ReviewActionBarSpace'), 'review footer is viewport-fixed and has a content spacer');
 assert(mainSource.includes('const MAX_FINDING_ID_LENGTH = 25;') && /engine\.exportPackage\(string\(args\[0\], 36\), args\[1\]\.map\(findingId\), args\[2\]\)/.test(mainSource), 'export accepts complete IDs for findings from the source version');
 assert(/engine\.finding\(string\(args\[0\], 36\), findingId\(args\[1\]\)\)/.test(mainSource), 'open-finding accepts complete IDs for findings from the source version');
+const raw = (path, payload) => ({ path, operation: 'ADD', mode: 0o644, size: Buffer.byteLength(payload), encoding: 'RAW', payload });
+const matches = scan([raw('sample.txt', '\ufeffordinary\r\nmail person-one@sample.test\r\ntoken="fictional-sample"\n\nmail person-two@sample.test')], true);
+assert.deepEqual(matches.map(({ public: finding }) => [finding.preview, finding.line, finding.context.before, finding.context.after]), [
+  ['fictional-sample', 3, 'token="', '"'],
+  ['person-one@sample.test', 2, 'mail ', '\r'],
+  ['person-two@sample.test', 5, 'mail ', ''],
+], 'each rule tracks its own line offsets and preserves CRLF context');
+const wideContext = scan([raw('wide.txt', `${'a'.repeat(170)} person@sample.test ${'b'.repeat(170)}`)], true)[0].public.context;
+assert.equal(wideContext.before, `${'a'.repeat(159)} `);
+assert.equal(wideContext.after, ` ${'b'.repeat(159)}`);
+const names = Array.from({ length: MAX_FINDINGS }, (_, i) => raw(`folder-${i}/.env`, ''));
+assert.equal(scan(names, true).length, MAX_FINDINGS, 'the renderer can submit exactly 10,000 decisions');
+assert.throws(() => scan([...names, raw('last/.env', '')], true), /больше 10 000 совпадений/);
+const lines = 'person@sample.test\n'.repeat(MAX_FINDINGS);
+assert.equal(scan([raw('rows.txt', lines)], true).length, MAX_FINDINGS);
+assert.throws(() => scan([raw('rows.txt', lines), raw('last/.env', '')], true), /больше 10 000 совпадений/);
 const states = []; let stateIndex = 0;
 const react = { ...React, useState(initial) { const index = stateIndex++; if (!(index in states)) states[index] = typeof initial === 'function' ? initial() : initial; return [states[index], next => states[index] = typeof next === 'function' ? next(states[index]) : next]; }, useMemo: fn => fn() };
 const components = new Map(); const component = name => { if (!components.has(name)) components.set(name, Object.assign(() => null, { displayName: name })); return components.get(name); };
@@ -30,7 +47,8 @@ function button(node, exact) { let found; walk(node, item => { if (item.type?.di
   let view = render(props); let text = allText(view);
   assert(text.includes('a.txt') && text.includes('clean.ts') && text.includes('key.json'), 'tree contains included, clean and rule-excluded files');
   assert(text.includes('Нужно решение · 2') && text.includes('Без совпадений') && text.includes('Исключено правилом'), `tree status distinguishes review states: ${text}`);
-  button(view, 'Принять файл · 2').props.onClick(); assert.equal(JSON.stringify(actions.pop()), JSON.stringify([['replaceable', 'not-replaceable'], 'keep']));
+  button(view, 'Оставить значения · 2').props.onClick(); assert.equal(JSON.stringify(actions.pop()), JSON.stringify([['replaceable', 'not-replaceable'], 'keep']));
+  assert(button(view, 'Следующий файл на проверку').props.disabled, 'next is unavailable when the only unresolved file is already open');
   view = render({ ...props, kept: ['already-kept', 'not-replaceable'] });
   button(view, 'Заменить нерешённые на * · 1').props.onClick(); assert.equal(JSON.stringify(actions.pop()), JSON.stringify([['replaceable'], 'mask']));
   view = render({ ...props, redactedIds: ['replaceable'], kept: ['already-kept'] });
@@ -46,7 +64,7 @@ function button(node, exact) { let found; walk(node, item => { if (item.type?.di
   states[2] = 'src/clean.ts';
   const cleanView = render({ ...props, redactedIds: ['replaceable'], kept: ['already-kept'] });
   assert(allText(cleanView).includes('Автоматическая проверка может пропустить'), 'clean file has explicit review guidance');
-  assert(button(cleanView, 'Следующий нерешённый').props.disabled === false, 'navigation remains available while unresolved findings exist');
+  assert(button(cleanView, 'Следующий файл на проверку').props.disabled === false, 'navigation remains available while another file needs a decision');
   assert(cleanView.props?.children, 'workspace remains mounted after selection changes');
   states.length = 0;
   const paths = ['first.txt', 'resolved.txt', 'masked.txt', 'omitted.txt', 'blocked.txt', 'last.txt'];
@@ -57,16 +75,16 @@ function button(node, exact) { let found; walk(node, item => { if (item.type?.di
   view = render(navigation);
   states[0] = 'first.txt';
   view = render(navigation);
-  button(view, 'Принять файл · 1').props.onClick();
+  button(view, 'Оставить значения · 1').props.onClick();
   assert.equal(states[2], 'last.txt', 'accept advances past resolved, masked and excluded files');
   view = render(navigation);
   let activePath;
   walk(view, node => { if (node.props?.['aria-current'] === 'page') activePath = textOf(node); });
   assert.equal(activePath, 'last.txt', 'next file remains visible in the tree despite the search filter');
-  button(view, 'Принять файл · 1').props.onClick();
+  button(view, 'Оставить значения · 1').props.onClick();
   assert.equal(states[2], 'first.txt', 'accept wraps to an earlier unresolved file');
   view = render({ ...navigation, kept: ['resolved.txt', 'last.txt'] });
-  button(view, 'Принять файл · 1').props.onClick();
+  button(view, 'Оставить значения · 1').props.onClick();
   assert.equal(states[2], 'first.txt', 'accepting the last unresolved file preserves selection');
   view = render(navigation);
   button(view, 'Заменить нерешённые на * · 1').props.onClick();

@@ -209,6 +209,31 @@ async function runUnavailableAttachmentsCase(root) {
     await assert.rejects(receiverEngine.loadPackage(files[0], receiver.id), /вложение повреждено/i);
     await fs.writeFile(filename, asset);
   }
+  await senderEngine.discardPending(sender.id);
+  const binaryOnly = await senderEngine.analyze(sender.id, 'outgoing', undefined, { mode: 'compare', fromBranch: branch, fromCommit: a, toBranch: branch, toCommit: b });
+  await senderEngine.selectExport(binaryOnly.token, ['new.md']);
+  const binaryFiles = await senderEngine.exportPackage(binaryOnly.token, [], false);
+  await fs.rm(binaryFiles.find(file => /\.basebinary\d+\.md$/.test(file)));
+  const empty = await receiverEngine.loadPackage(binaryFiles[0], receiver.id);
+  assert.deepEqual(empty.entries, []);
+  assert.deepEqual(empty.unavailablePaths, ['new.md']);
+  await assert.rejects(receiverEngine.preparePackage(empty.token, []), /нужны вложения/i);
+  await assert.rejects(receiverEngine.preflight(binaryFiles[0], target, receiver.id), /нужны вложения/i);
+  assert.deepEqual(await fs.readFile(path.join(target, 'old.md')), asset);
+}
+
+async function runCombinedFindingLimit(root) {
+  const source = path.join(root, 'source-finding-limit'); const output = path.join(root, 'out-finding-limit');
+  await fs.mkdir(source); await fs.mkdir(output); git(source, ['init', '-b', 'main']);
+  const fixture = 'sample@example.invalid\n';
+  await fs.writeFile(path.join(source, 'contacts.txt'), fixture.repeat(5000));
+  commit(source, 'A'); const a = git(source, ['rev-parse', 'HEAD']);
+  await fs.appendFile(path.join(source, 'contacts.txt'), fixture);
+  commit(source, 'B'); const b = git(source, ['rev-parse', 'HEAD']);
+  const sender = profile(crypto.randomUUID(), 'sender', 'internal', source, 'main');
+  const engine = new Engine(await storeAt(path.join(root, 'finding-limit-sender'), sender, output));
+  const analysis = await engine.analyze(sender.id, 'outgoing', undefined, { mode: 'compare', fromBranch: 'main', fromCommit: a, toBranch: 'main', toCommit: b });
+  await assert.rejects(engine.selectExport(analysis.token, ['contacts.txt']), /10[\s\u00a0]000/);
 }
 
 async function runVersionGuards(root) {
@@ -234,6 +259,7 @@ async function runVersionGuards(root) {
     await runReviewMasksCase(root);
     await runAtomicRenameCase(root);
     await runUnavailableAttachmentsCase(root);
+    await runCombinedFindingLimit(root);
     await runCase(root, false); await runCase(root, true); await runCase(root, true, true); await runCase(root, true, false, true); await runWorkingCase(root); await runVersionGuards(root);
     console.log('Transport v7 / three-way merge checks passed: independent Git histories, working-copy B, branch guards, source/local/incoming preview, CRLF/BOM preservation, DLP for A, Markdown attachment selection, binary attachment integrity and omission, atomic rename, literal separator, conflict blocks, incoming choice and keep-local exclusion.');
   }

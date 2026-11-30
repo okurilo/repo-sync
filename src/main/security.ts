@@ -3,6 +3,10 @@ import type { Finding, RecordData } from '../shared/types';
 import { decode } from './transport';
 
 export interface PrivateFinding { public: Finding; value: string; offset: number; payloadLine?: number }
+export const MAX_FINDINGS = 10_000;
+export function checkFindingLimit(count: number): void {
+  if (count > MAX_FINDINGS) throw new Error('Найдено больше 10 000 совпадений. Исключите часть файлов и повторите проверку.');
+}
 interface Rule { pattern: RegExp; reason: string; severity: 'warning' | 'block'; replacement: string; group?: number }
 const rules: Rule[] = [
   { pattern: /-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----/g, reason: 'Возможный закрытый ключ', severity: 'block', replacement: 'REPOSYNC_REDACTED' },
@@ -35,20 +39,28 @@ export function scan(records: RecordData[], local: boolean): PrivateFinding[] {
     const text = bytes.toString('utf8');
     const canReplace = local && record.encoding === 'RAW' && record.operation !== 'RENAME';
     const sensitiveFile = /(?:^|\/)\.env(?:\.|$)|\.(?:pem|key)$/i.test(record.path);
-    if (sensitiveFile) findings.push({ public: { id: sha256(`${record.path}:sensitive-file`).slice(0, 20), path: record.path, line: 1, preview: 'Имя файла с возможными данными доступа', context: { before: '', match: record.path, after: '', location: 'Проверка по имени или расширению файла: .env, .pem, .key' }, reason: 'Файл может содержать данные доступа', severity: 'block', replacement: '', canReplace: false }, value: '', offset: 0 });
+    if (sensitiveFile) {
+      checkFindingLimit(findings.length + 1);
+      findings.push({ public: { id: sha256(`${record.path}:sensitive-file`).slice(0, 20), path: record.path, line: 1, preview: 'Имя файла с возможными данными доступа', context: { before: '', match: record.path, after: '', location: 'Проверка по имени или расширению файла: .env, .pem, .key' }, reason: 'Файл может содержать данные доступа', severity: 'block', replacement: '', canReplace: false }, value: '', offset: 0 });
+    }
     const firstFinding = findings.length;
     for (const rule of rules) {
       rule.pattern.lastIndex = 0;
+      let line = 1;
+      let nextBreak = text.indexOf('\n');
       for (const match of text.matchAll(rule.pattern)) {
         const value = match[rule.group ?? 0];
         if (!value || value === 'REPOSYNC_REDACTED' || value === 'test@example.invalid' || /^\*+$/.test(value)) continue;
         const offset = match.index + (rule.group ? match[0].lastIndexOf(value) : 0);
-        const line = text.slice(0, offset).split('\n').length;
+        while (nextBreak >= 0 && nextBreak < offset) {
+          line++;
+          nextBreak = text.indexOf('\n', nextBreak + 1);
+        }
+        checkFindingLimit(findings.length + 1);
         const context = /(?:mock|mocks|fixtures|test-data|seed|demo)(?:\/|$)/i.test(record.path) ? ' · контекст тестовых данных' : '';
         findings.push({ public: { id: sha256(`${record.path}:${offset}:${rule.reason}:${value}`).slice(0, 20), path: record.path, line,
           preview: value.slice(0, 160), reason: rule.reason + context,
           severity: rule.severity, replacement: rule.replacement, canReplace }, value, offset });
-        if (findings.length >= 10_000) throw new Error('Найдено 10 000 совпадений. Исключите часть файлов и повторите проверку.');
       }
     }
     const matches = findings.slice(firstFinding);
@@ -56,10 +68,10 @@ export function scan(records: RecordData[], local: boolean): PrivateFinding[] {
       const payloadLine = item.public.line;
       const location = findingLocation(record, payloadLine, text);
       item.payloadLine = payloadLine; item.public.line = location.line;
-      const start = Math.max(0, text.lastIndexOf('\n', item.offset - 1) + 1, item.offset - 160);
-      const endOfLine = text.indexOf('\n', item.offset + item.value.length);
-      const end = Math.min(endOfLine < 0 ? text.length : endOfLine, item.offset + item.value.length + 160);
-      item.public.context = { before: text.slice(start, item.offset), match: text.slice(item.offset, item.offset + Math.min(item.value.length, 160)) + (item.value.length > 160 ? '…' : ''), after: text.slice(item.offset + item.value.length, end), location: `${record.operation === 'MODIFY' ? 'Изменения · ' : ''}${location.before ? 'строка до изменений:' : 'строка после изменений:'} ${location.line}` };
+      const before = text.slice(Math.max(0, item.offset - 160), item.offset);
+      const valueEnd = item.offset + item.value.length;
+      const after = text.slice(valueEnd, valueEnd + 160).split('\n', 1)[0]!;
+      item.public.context = { before: before.slice(before.lastIndexOf('\n') + 1), match: text.slice(item.offset, item.offset + Math.min(item.value.length, 160)) + (item.value.length > 160 ? '…' : ''), after, location: `${record.operation === 'MODIFY' ? 'Изменения · ' : ''}${location.before ? 'строка до изменений:' : 'строка после изменений:'} ${location.line}` };
     }
   }
   return findings;

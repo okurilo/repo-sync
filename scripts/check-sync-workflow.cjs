@@ -22,7 +22,7 @@ const entries = [{ path: 'code.ts', operation: 'REPLACE' }, { path: 'a.PNG', ope
 const analysis = { token: 't', state: 'head', entries, changes: { DELETE: 1 }, findings: [], lineChanges: {}, estimatedBytes: 1000, parts: 1 };
 function findAction(node, label) { if (!node || typeof node !== 'object') return null; if (node.type?.displayName === 'Button' && node.props.children === label) return node; for (const child of Array.isArray(node.props?.children) ? node.props.children : [node.props?.children]) { const result = findAction(child, label); if (result) return result; } return null; }
 async function begin() { find(render(), 'AppShell').props.outgoing(); await finish('localState', {}); await finish('listCommits', []); await finish('listBranches', ['main']); assert.equal(props().step, 'source'); assert.equal(queue.length, 0, 'source does not analyze automatically'); findAction(props().sourceControls, 'Показать изменения').props.onClick(); await finish('analyze', analysis); await finish('settings', settings); }
-const local = { branch: 'main', head: 'h', workingChanges: {staged:0,unstaged:0,untracked:0}, issue: null };
+const local = { branch: 'main', head: 'h', branches: ['main'], workingChanges: {staged:0,unstaged:0,untracked:0}, issue: null };
 async function incoming() {
   find(render(), 'AppShell').props.incoming(); await finish('localState', local);
   await finish('branchContext', { branches: ['main','feature'], defaultBranch: 'main' });
@@ -74,6 +74,21 @@ async function compare() { props().sourceControls.props.compare({mode:'branch',b
       await finish('refreshSource', { commits: [{ sha: 'fresh', date: 'today' }] });
       assert.equal(props().sourceControls.props.commits[0].sha, 'fresh');
       assert.equal(props().error, '');
+      props().sourceControls.props.change({ ...props().sourceControls.props.selection, commit: 'fresh' });
+      props().sourceControls.props.reload(); await tick();
+      assert.equal(props().sourceControls.props.commits.length, 0, 'reload clears history before the first request completes');
+      const branches = queue.shift(); assert.equal(branches.name, 'branchContext');
+      branches.reject(new Error('Список веток недоступен')); await tick();
+      assert.equal(props().error, 'Список веток недоступен');
+      assert.equal(props().sourceControls.props.selection.commit, 'fresh', 'explicit SHA persists for the next retry');
+      props().sourceControls.props.reload(); await finish('branchContext', context);
+      await finish('refreshSource', { branches: context.branches, commits: [] });
+      assert.equal(props().error, 'История ветки недоступна. Нажмите «Обновить ветки».');
+      assert.equal(props().retryComparison, undefined, 'source retry uses the reload button');
+      props().sourceControls.props.reload(); await finish('branchContext', context);
+      await finish('refreshSource', { branches: ['main'], commits: [] });
+      assert.deepEqual([...props().sourceControls.props.context.branches], ['main'], 'a branch removed during history refresh is shown as unavailable');
+      assert.equal(props().error, '');
     }
   }
   props().sourceControls.props.reset();
@@ -97,6 +112,14 @@ async function compare() { props().sourceControls.props.compare({mode:'branch',b
   assert.equal(props().sourceControls.props.selection.from, undefined);
   assert.equal(props().sourceControls.props.commits.length, 2);
   assert.equal(queue.length, 0, 'an incomplete range is never submitted on a branch switch');
+  find(render(), 'AppShell').props.settings();
+  const saving = find(render(), 'FileFilters').props.save(['*.log']);
+  await finish('saveFilters', { ...settings, profiles: [targetBranch], globalExclusions: ['*.log'] });
+  await saving;
+  assert.equal(queue.length, 0, 'saving global rules does not submit an unfinished source');
+  assert.equal(props().step, 'source');
+  assert.equal(props().sourceControls.props.selection.from, undefined);
+  find(render(), 'Dialog').props.onClose();
   states[0] = settings;
   preferences.clear();
   await compare();
@@ -120,14 +143,29 @@ async function compare() { props().sourceControls.props.compare({mode:'branch',b
     await finish('prepareIncoming',{token:'review',entries:[entries[0]],...blocker});
     assert.equal(props().step,'apply'); assert.equal(queue.length,0);
   }
-  await begin(); props().checkSelection(); await finish('selectExport',{findings:[{id:'f',path:'code.ts',severity:'block'}],originalFindings:[{id:'f',path:'code.ts',severity:'block'}],parts:1,estimatedBytes:20}); await finish('settings',settings);
+  const reviewCases = [{ id: 'f', path: 'code.ts', severity: 'block' }, { id: 'name', path: 'code.ts', severity: 'warning' }, { id: 'image', path: 'a.PNG', severity: 'warning' }];
+  await begin(); props().checkSelection(); await finish('selectExport',{ findings: reviewCases, originalFindings: reviewCases, parts:1, estimatedBytes:20 }); await finish('settings',settings);
   assert.equal(props().step,'security'); assert(props().reviewReady);
-  const reviewSnapshot=props().reviewFindings;props().decide(['f'],'keep');await tick();assert.equal(queue.length,0,'accepting without a mask does not rescan');assert(props().reviewReady);assert.equal(props().reviewFindings,reviewSnapshot,'review data remains mounted after a local decision');
+  const reviewSnapshot=props().reviewFindings;props().decide(['name'],'keep');await tick();assert.equal(queue.length,0,'accepting without a mask does not rescan');assert(props().reviewReady);assert.equal(props().reviewFindings,reviewSnapshot,'review data remains mounted after a local decision');
   props().decide(['f'],'mask'); await tick(); assert(!props().reviewReady,'recalculation invalidates export readiness');
   assert.equal(props().step,'security');assert.equal(props().reviewFindings,reviewSnapshot,'pending recalculation retains the current findings');
   const failed=queue.shift(); assert.equal(failed.name,'selectExport'); failed.reject(new Error('Scan failed')); await tick(); assert(!props().reviewReady); assert.equal(props().error,'Scan failed');
   assert.equal(props().step,'security');assert.equal(props().reviewFindings,reviewSnapshot,'failed recalculation keeps the review visible');
-  props().setStep('compare'); props().checkSelection(); await finish('selectExport',{findings:[],originalFindings:[],parts:1,estimatedBytes:20}); await finish('settings',settings); assert.equal(props().step,'apply','no findings still has explicit review stage');
+  props().retryReview();
+  const retried = await finish('selectExport', { findings: reviewCases.slice(1), originalFindings: reviewCases, redactedIds: ['f'] });
+  await finish('settings', settings);
+  assert.equal(retried.args[0], 't');
+  assert.deepEqual([...retried.args[2]], ['f'], 'retry uses the same comparison and requested decisions');
+  assert.deepEqual([...props().kept], ['name']);
+  assert(props().reviewReady);
+  props().decide(['image'], 'mask');
+  await finish('selectExport', { findings: [reviewCases[1]], originalFindings: reviewCases, redactedIds: ['f', 'image'] }); await finish('settings', settings);
+  props().toggleReviewPath('a.PNG', false);
+  await finish('selectExport', { findings: [reviewCases[1]], originalFindings: reviewCases, redactedIds: ['f'] }); await finish('settings', settings);
+  props().setStep('compare'); props().checkSelection();
+  const returned = await finish('selectExport',{findings:[],originalFindings:[],parts:1,estimatedBytes:20});
+  assert.deepEqual([...returned.args[2]], ['f'], 'returning to review sends masks for included files only');
+  await finish('settings',settings); assert.equal(props().step,'apply','no findings still has explicit review stage');
   props().exportPackage(); await finish('exportPackage',['part.md']); await finish('settings',settings); assert.equal(props().step,'done');
   props().openOutputDirectory(); await finish('openOutputDirectory',undefined);
   await begin();
@@ -152,6 +190,17 @@ async function compare() { props().sourceControls.props.compare({mode:'branch',b
   await finish('settings', settings);
   assert.deepEqual([...undoMask.args[2]], [], 'automatic coverage is never sent back as an explicit replacement');
   assert.equal(props().redactedIds.length, 0, 'undo also clears automatically covered findings');
+  find(render(), 'AppShell').props.settings();
+  const rescanning = find(render(), 'FileFilters').props.save(['*.log']);
+  await finish('saveFilters', { ...settings, globalExclusions: ['*.log'] });
+  const recompute = queue.shift();
+  assert.equal(recompute.name, 'analyze');
+  assert.equal(props().step, 'compare', 'saved rules leave the review before invalidating its comparison');
+  recompute.reject(new Error('Git temporarily unavailable')); await rescanning;
+  assert.equal(props().comparison, null);
+  assert.equal(props().retryReview, undefined, 'failed recompute may retry the comparison only');
+  assert(props().selectedIncomingPaths.includes('code.ts'));
+  find(render(), 'Dialog').props.onClose();
   await incoming(); props().sourceControls.props.compare({mode:'branch',branch:'feature',baseBranch:'main'}); await tick(); queue.shift().reject(new Error('Git unavailable')); await tick(); assert.equal(props().step,'source'); assert.equal(props().error,'Git unavailable'); assert.equal(props().analysis,null);
   props().retryComparison(); await finish('analyze',analysis); assert.equal(props().step,'compare','manual retry recovers failed comparison');
   props().onSelectedIncomingPathsChange(['code.ts']); props().checkSelection(); await finish('localState', local);
@@ -204,10 +253,31 @@ async function compare() { props().sourceControls.props.compare({mode:'branch',b
   const selectionProps={step:'compare',direction:'incoming',locked:false,error:'',comparison:{...props().comparison,entries:[]},selectedIncomingPaths:[]};
   assert(!button(view(selectionProps),'Проверить результат').props.disabled,'empty diff can be checked without writing');
   assert(button(view({...selectionProps,comparison:props().comparison}),'Проверить выбранные файлы').props.disabled,'empty selection of nonempty diff cannot proceed');
+  const unavailablePaths = ['archive.bin'];
+  let reopened = false;
+  const allUnavailable = view({ ...selectionProps, comparison: { ...selectionProps.comparison, unavailablePaths }, choosePackage: () => { reopened = true; } });
+  assert(text(allUnavailable).includes('Для применения пакета нужны вложения'));
+  assert(!button(allUnavailable, 'Проверить результат') && !text(allUnavailable).includes('Новых изменений нет'));
+  button(allUnavailable, 'Открыть пакет заново').props.onClick();
+  assert(reopened, 'an incomplete package has a direct path back to the file picker');
+  const partialComparison = { ...props().comparison, unavailablePaths };
+  const partial = view({ ...selectionProps, comparison: partialComparison, selectedIncomingPaths: ['code.ts'] });
+  assert(text(partial).includes('Операций без вложений: 1') && !button(partial, 'Проверить выбранные файлы').props.disabled);
+  const finished = view({ ...selectionProps, step: 'done', comparison: partialComparison, importPreview: { entries: [entries[0]] }, error: 'Не удалось открыть папку', retryComparison() {} });
+  assert(text(finished).includes('archive.bin') && text(finished).includes('Не удалось открыть папку'));
+  assert(!button(finished, 'Повторить чтение пакета'), 'an error opening the destination must not restart the transfer');
+  let reviewButtonCalled = false;
+  const reviewFailure = { ...exportProps, reviewReady: false, retryReview: () => { reviewButtonCalled = true; }, retryComparison() {} };
+  const reviewError = view({ ...reviewFailure, error: 'Проверка прервана' });
+  assert(button(reviewError, 'Обновить сравнение'), 'an expired comparison still has a fallback');
+  button(reviewError, 'Повторить проверку данных').props.onClick();
+  assert(reviewButtonCalled && button(view(reviewFailure), 'Повторить проверку данных'), 'retry stays available after another action clears the error');
   const sourceView=view({...selectionProps,step:'source'});assert(!find(sourceView,'Comparison'),'source stage has no diff or stale actions');
   const sourceModule={exports:{}};
   vm.runInNewContext(ts.transpileModule(fs.readFileSync('src/renderer/features/IncomingSource.tsx','utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX}}).outputText,{exports:sourceModule.exports,require(name){if(name==='react')return {...React,useState:init=>[init,()=>{}]};if(name==='react/jsx-runtime')return require(name);return new Proxy({},{get:(_,key)=>component(key)});}});
   const source=(selection, change=()=>{})=>sourceModule.exports.IncomingSource({branch:'feature',context:{branches:['main','feature']},selection,commits:[{sha:'sha',date:'today'}, {sha:'older',date:'yesterday'}],busy:false,change,compare(){},reload(){}});
+  const emptyHistory = sourceModule.exports.IncomingSource({ branch: 'feature', context: { branches: ['feature'] }, selection: { mode: 'commit', branch: 'feature' }, commits: [], busy: false });
+  assert(button(emptyHistory, 'Показать изменения').props.disabled);
   for(const mode of ['branch','branches','commit','range','repositories','zero'])assert(!button(source({mode,branch:'feature',baseBranch:'main',from:'older',commit:'sha'}),'Показать изменения').props.disabled,mode+' is available');
   for(const selection of [{mode:'branch',branch:'feature'},{mode:'branches',branch:'feature',baseBranch:'feature'},{mode:'range',branch:'feature',commit:'sha'}])assert(button(source(selection),'Показать изменения').props.disabled,'invalid source cannot be compared');
   for (const selection of [{ mode: 'branches', branch: 'feature', baseBranch: 'gone' }, { mode: 'branch', branch: 'gone', baseBranch: 'main' }]) {
@@ -297,9 +367,57 @@ async function compare() { props().sourceControls.props.compare({mode:'branch',b
   assert.equal(props().step, 'source');
   const workingSource = find(props().sourceControls, 'LocalCompareSource');
   assert(workingSource.props.selection.toWorking, 'changing branches leaves the working-copy choice explicit');
+  assert.deepEqual([...workingSource.props.branches], ['main', 'feature'], 'source branch choices come from the fresh Git state');
   assert(button(props().sourceControls, 'Показать изменения').props.disabled);
   workingSource.props.change({ ...workingSource.props.selection, toWorking: false });
   assert(!button(props().sourceControls, 'Показать изменения').props.disabled);
   assert.equal(queue.length, 0, 'no background compare uses the wrong working copy');
+  const historyModule = { exports: {} };
+  const historyCode = ts.transpileModule(fs.readFileSync('src/renderer/features/LocalCompareSource.tsx', 'utf8'), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } }).outputText;
+  const historyState = []; let historyIndex = 0; let historyEffect;
+  vm.runInNewContext(historyCode, { exports: historyModule.exports, window: { reposync: api }, require(name) {
+    if (name === 'react') return { useEffect(effect) { historyEffect = effect; }, useState(initial) { const i = historyIndex++; if (!(i in historyState)) historyState[i] = initial; return [historyState[i], next => { historyState[i] = next; }]; } };
+    if (name === 'react/jsx-runtime') return require(name);
+    return { Row: 'div' };
+  } });
+  const historySelection = { ...workingSource.props.selection, toWorking: false, toBranch: 'feature', fromCommit: 'a'.repeat(40) };
+  find(props().sourceControls, 'LocalCompareSource').props.change(historySelection);
+  function historyView(selection = historySelection) {
+    historyIndex = 0;
+    return historyModule.exports.LocalCompareSource({ ...workingSource.props, selection });
+  }
+  historyView();
+  const stopHistory = historyEffect(); await tick();
+  assert.equal(queue.length, 1, 'only one history request owns the main IPC');
+  assert.equal(queue[0].args[0].branch, 'main');
+  findAction(props().sourceControls, 'Показать изменения').props.onClick(); await tick();
+  assert.equal(queue.length, 1, 'analysis waits for the shared history request');
+  const aCommit = { sha: historySelection.fromCommit, date: 'today', subject: 'Selected A' };
+  await finish('listCommits', [aCommit]);
+  const bHistory = await finish('listCommits', [{ sha: 'b'.repeat(40), date: 'today', subject: 'Selected B' }]);
+  assert.equal(bHistory.args[0].branch, 'feature');
+  await finish('analyze', analysis); await finish('settings', states[0]);
+  assert.equal(queue.length, 0);
+  function options(node, type) {
+    if (Array.isArray(node)) return node.flatMap(child => options(child, type));
+    if (!node || typeof node !== 'object') return [];
+    return node.type === type ? [node] : options(node.props?.children, type);
+  }
+  options(historyView(), 'input').find(input => input.props.type === 'search').props.onChange({ target: { value: 'no matching commit' } });
+  const aSelect = options(historyView(), 'select').find(item => item.props.value === aCommit.sha);
+  assert(options(aSelect.props.children, 'option').some(item => item.props.value === aCommit.sha), 'a filtered option still shows the selected SHA');
+  stopHistory();
+  const workingView = historyView({ ...historySelection, toBranch: 'main', toWorking: true });
+  assert(options(workingView, 'input').filter(input => input.props.type === 'search').at(-1).props.disabled, 'working-copy B has no active SHA entry');
+  const finishHistory = historyEffect();
+  await finish('listCommits', [aCommit]);
+  assert.equal(queue.length, 0, 'the same branch supplies both histories with one request');
+  finishHistory();
+  const missingBranch = { ...historySelection, fromBranch: 'removed' };
+  const missingView = historyView(missingBranch);
+  const unavailable = options(missingView, 'option').find(item => item.props.value === 'removed');
+  assert(unavailable?.props.disabled, 'a removed branch remains visible as unavailable');
+  props().setStep('source'); find(props().sourceControls, 'LocalCompareSource').props.change(missingBranch);
+  assert(button(props().sourceControls, 'Показать изменения').props.disabled, 'a removed branch cannot be compared');
   console.log('PASS: explicit sources, local-only A/B mode, completion folder routing, no automatic analysis, back/selection/consent, single-flight, local blocker, apply, review/scan failure, export and retry');
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -50,7 +50,7 @@ export function SecurityReview({ analysis, kept, decide, selectedPaths, togglePa
   const isIncluded = selected.has(selectedPath) && !selectedEntry?.excludedBy;
   const unresolved = selectedFindings.filter(item => !keptSet.has(item.id) && !maskedSet.has(item.id));
   const replaceable = unresolved.filter(item => item.canReplace);
-  const totalUndecided = analysis.findings.filter(item => selected.has(item.path) && !keptSet.has(item.id) && !maskedSet.has(item.id)).length;
+  const undecidedPaths = analysis.entries.filter(entry => selected.has(entry.path) && !entry.excludedBy && (unresolvedByPath.get(entry.path) ?? 0) > 0).map(entry => entry.path);
 
   const tree = useMemo(() => {
     const root: FileNode = { folders: new Map(), paths: [] };
@@ -73,7 +73,7 @@ export function SecurityReview({ analysis, kept, decide, selectedPaths, togglePa
       {files.map(path => {
         const entry = entryByPath.get(path)!; const items = findingsByPath.get(path) ?? [];
         const pending = unresolvedByPath.get(path) ?? 0; const included = selected.has(path) && !entry.excludedBy;
-        const status = entry.excludedBy ? `Исключено правилом ${entry.excludedBy}` : !included ? 'Исключён' : pending ? `Нужно решение · ${pending}` : items.length ? 'Проверен' : 'Без совпадений';
+        const status = entry.excludedBy ? `Исключено правилом ${entry.excludedBy}` : !included ? 'Исключён' : pending ? `Нужно решение · ${pending}` : items.length ? 'Решения приняты' : 'Без совпадений';
         return <Row key={path} style={{ gap: 4, flexWrap: 'nowrap', alignItems: 'start' }}>
           <FileToggle><input aria-label={`${included ? 'Исключить' : 'Включить'} файл ${path}`} type="checkbox" checked={included} disabled={busy || !!entry.excludedBy} onChange={event => togglePath(path, event.target.checked)} /></FileToggle>
           <div style={{ minWidth: 0, flex: 1 }}>
@@ -93,9 +93,9 @@ export function SecurityReview({ analysis, kept, decide, selectedPaths, togglePa
     }
   }
   function nextUndecided(): void {
-    const paths = analysis.entries.filter(entry => selected.has(entry.path) && !entry.excludedBy && (unresolvedByPath.get(entry.path) ?? 0) > 0).map(entry => entry.path);
-    if (!paths.length) return;
-    const index = paths.indexOf(selectedPath); setSelectedPath(paths[(index + 1 + paths.length) % paths.length]!);
+    if (!undecidedPaths.length) return;
+    const index = undecidedPaths.indexOf(selectedPath);
+    setSelectedPath(undecidedPaths[(index + 1) % undecidedPaths.length]!);
   }
 
   return <div style={{ marginTop: 24, minWidth: 0 }}>
@@ -116,10 +116,10 @@ export function SecurityReview({ analysis, kept, decide, selectedPaths, togglePa
             {selectedFindings[0] && <Button disabled={busy} onClick={() => open(selectedFindings[0]!)}>Показать файл</Button>}
           </Row>
           <Row style={{ margin: '16px 0', gap: 8 }}>
-            <Button disabled={busy || !unresolved.length || !isIncluded} onClick={() => decideFile('keep')}>Принять файл · {unresolved.length}</Button>
+            <Button disabled={busy || !unresolved.length || !isIncluded} onClick={() => decideFile('keep')}>Оставить значения · {unresolved.length}</Button>
             <Button disabled={busy || !replaceable.length || !isIncluded} onClick={() => decideFile('mask')}>Заменить нерешённые на * · {replaceable.length}</Button>
             <Button disabled={busy || !!selectedEntry.excludedBy} onClick={() => togglePath(selectedPath, !isIncluded)}>{isIncluded ? 'Исключить файл' : 'Вернуть файл'}</Button>
-            <Button disabled={busy || !totalUndecided} onClick={nextUndecided}>Следующий нерешённый</Button>
+            <Button disabled={busy || !undecidedPaths.some(path => path !== selectedPath)} onClick={nextUndecided}>Следующий файл на проверку</Button>
           </Row>
           {isIncluded && selectedEntry.operation === 'RENAME' && selectedFindings.length > 0 && <Muted>Переименование переносится целиком. Оставьте значения или исключите файл.</Muted>}
           {selectedFindings.length ? selectedFindings.map(finding => {
@@ -134,7 +134,7 @@ export function SecurityReview({ analysis, kept, decide, selectedPaths, togglePa
               {covered && <small style={{ display: 'block', marginTop: 8 }}>Чтобы изменить решение, сначала отмените перекрывающую замену.</small>}
               {!isIncluded && <small style={{ display: 'block', marginTop: 8 }}>Файл пропущен. Решение сохранено и восстановится при возврате файла.</small>}
             </Finding>;
-          }) : <p>{isIncluded ? 'Совпадений не найдено. Автоматическая проверка может пропустить чувствительные данные; проверьте содержимое файла.' : 'Файл исключён из пакета и не сканировался.'}</p>}
+          }) : <p>{isIncluded ? 'Совпадений не найдено. Автоматическая проверка может пропустить чувствительные данные; проверьте содержимое файла.' : 'Этот файл исключён из пакета.'}</p>}
         </>}
       </Details>
     </Workspace>

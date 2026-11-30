@@ -9,12 +9,14 @@ import type { Analysis, BackupSummary, RestorePreview, Baseline, CodeComparison,
 import { localState, requireLocalReady, git, readTree, readWorkingTree, workingPaths, writeGitGuard, refreshSource, resolveSource, safePath, scopeHash, sha256, validatePath, validateSource, type ResolvedSource, type Tree } from './infra/git';
 import { atomicJSON, parseSettings, SettingsStore } from './infra/settings';
 import { decode, encode, exportArtifacts, loadTransport, MAX_BYTES, newPackageId, parseTransport, splitTransport, object, string, integer } from './transport';
-import { findingLocation, scan, type PrivateFinding } from './security';
+import { checkFindingLimit, findingLocation, scan, type PrivateFinding } from './security';
 
 function scanOutgoing(records: RecordData[], local: boolean): PrivateFinding[] {
   const current = scan(records, local);
   const bases = records.filter(record => record.mergeBase).map(record => ({ ...record, operation: 'REPLACE' as const, encoding: record.mergeBase!.encoding, payload: record.mergeBase!.payload }));
-  return [...current, ...scan(bases, false).map(finding => ({ ...finding, public: { ...finding.public, id: `base-${finding.public.id}`, reason: `${finding.public.reason} · исходная версия для слияния`, canReplace: false } }))];
+  const baseFindings = scan(bases, false);
+  checkFindingLimit(current.length + baseFindings.length);
+  return [...current, ...baseFindings.map(finding => ({ ...finding, public: { ...finding.public, id: `base-${finding.public.id}`, reason: `${finding.public.reason} · исходная версия для слияния`, canReplace: false } }))];
 }
 export const counts = (records: RecordData[]): Record<Operation, number> => {
   const result = { ADD: 0, MODIFY: 0, DELETE: 0, RENAME: 0, REPLACE: 0 };
@@ -627,6 +629,9 @@ export class Engine {
   }
   private async prepareTransport(transport: Transport, target: string, profileId: string, incoming?: ExportSession, selectedRecords: RecordData[] = transport.records, acceptedPaths: string[] = []): Promise<ImportPreview> {
     this.importSession = null;
+    if (!transport.records.length && transport.unavailablePaths?.length) {
+      throw new Error('Нужны вложения для применения пакета. Поместите их рядом с частями .md и откройте пакет снова.');
+    }
     const { profile } = this.context(profileId);
     if (profile.pending) throw new Error('Сначала подтвердите применение созданного пакета или отмените ожидание.');
     const root = await realpath(target);

@@ -181,20 +181,107 @@ async function checkScopedCancellation(directory) {
   if (process.platform === 'win32') return; // native process wrapper below uses a POSIX executable
   const bin = path.join(directory, 'bin'); await fs.mkdir(bin);
   const started = path.join(directory, 'started');
-  await fs.writeFile(path.join(bin, 'git'), `#!${process.execPath}\nconst fs=require('fs');fs.appendFileSync(${JSON.stringify(started)},'started\\n');if(process.argv.includes('owned'))setInterval(()=>{},1000);else setTimeout(()=>{process.stdout.write('foreground completed')},250);`, { mode: 0o755 });
+  const finish = path.join(directory, 'finish');
+  await fs.writeFile(path.join(bin, 'git'), `#!${process.execPath}\nconst fs=require('fs');fs.appendFileSync(${JSON.stringify(started)},'started\\n');if(process.argv.includes('owned'))setInterval(()=>{},1000);else {const timer=setInterval(()=>{if(fs.existsSync(${JSON.stringify(finish)})){clearInterval(timer);process.stdout.write('foreground completed')}},10);}`, { mode: 0o755 });
   const previousPath = process.env.PATH; process.env.PATH = bin + path.delimiter + previousPath;
+  const updater = new AppUpdater(directory, directory, 'unused-target', () => assert.fail('Unexpected quit'));
+  updater.root = directory; updater.state.phase = 'checking';
+  const foregroundAbort = new AbortController();
+  const owned = updater.repo(['owned']); const cancelled = assert.rejects(owned, /отменено/); void cancelled.catch(() => {});
+  const foreground = gitModule.git(directory, ['foreground'], undefined, undefined, 10_000, foregroundAbort.signal); void foreground.catch(() => {});
   try {
-    const updater = new AppUpdater(directory, directory, 'unused-target', () => assert.fail('Unexpected quit'));
-    updater.root = directory; updater.state.phase = 'checking';
-    const owned = updater.repo(['owned']); const cancelled = assert.rejects(owned, /отменено/); void cancelled.catch(() => {});
-    const foreground = gitModule.git(directory, ['foreground'], undefined, undefined, 2000);
-    for (let n = 0; ; n++) {
+    const deadline = performance.now() + 5000;
+    for (;;) {
       try { if ((await fs.readFile(started, 'utf8')).split('started').length >= 3) break; } catch { /* both processes must start */ }
-      assert(n < 100); await new Promise(resolve => setTimeout(resolve, 5));
+      assert(performance.now() < deadline, 'both Git fixtures must signal readiness'); await new Promise(resolve => setTimeout(resolve, 10));
     }
     updater.cancel(); await cancelled;
+    await fs.writeFile(finish, '');
     assert.equal((await foreground).toString(), 'foreground completed');
-  } finally { process.env.PATH = previousPath; }
+  } finally {
+    updater.cancel(); foregroundAbort.abort();
+    await Promise.allSettled([cancelled, foreground]);
+    process.env.PATH = previousPath;
+  }
+}
+
+async function checkUpdateBuildHandoff(directory) {
+  if (process.platform !== 'darwin') return;
+  const branch = 'updates';
+  const origin = path.join(directory, 'update-origin'); const checkout = path.join(directory, 'update-checkout');
+  const target = path.join(directory, 'Installed.app'); const executable = 'Contents/MacOS/RepoSync';
+  const runGit = (cwd, args) => execFileSync('git', args, { cwd, stdio: 'pipe' }).toString().trim();
+  const commit = cwd => {
+    runGit(cwd, ['add', '.']);
+    runGit(cwd, ['-c', 'user.name=QA', '-c', 'user.email=qa@example.invalid', 'commit', '-m', 'fixture']);
+    return runGit(cwd, ['rev-parse', 'HEAD']);
+  };
+  await fs.mkdir(origin); runGit(origin, ['init', '-b', branch]);
+  await fs.copyFile(path.join(directory, 'package.json'), path.join(origin, 'package.json'));
+  await fs.writeFile(path.join(origin, 'package-lock.json'), '{}');
+  const installed = commit(origin);
+  await fs.writeFile(path.join(origin, 'upstream.txt'), 'advertised update'); const advertised = commit(origin);
+  runGit(directory, ['clone', origin, checkout]);
+  await fs.writeFile(path.join(checkout, 'local.txt'), 'local commit'); const local = commit(checkout);
+  await fs.mkdir(path.dirname(path.join(target, executable)), { recursive: true });
+  await fs.writeFile(path.join(target, executable), 'installed executable', { mode: 0o755 });
+  const canonicalCheckout = await fs.realpath(checkout);
+  const newUpdater = () => {
+    const updater = new AppUpdater(path.join(directory, 'update-data'), checkout, target, () => assert.fail('Invalid update must not quit'));
+    Object.assign(updater.state, { phase: 'idle', branches: [branch], heads: { [branch]: advertised }, installedCommit: installed });
+    updater.root = canonicalCheckout;
+    return updater;
+  };
+  const actualGit = gitModule.git;
+  const signingKeys = ['CSC_NAME', 'CSC_LINK', 'CSC_KEYCHAIN'];
+  const signingEnv = signingKeys.map(key => process.env[key]);
+  gitModule.git = async (cwd, args, ...rest) => args.slice(0, 2).join(' ') === 'remote get-url'
+    ? Buffer.from('https://github.com/okurilo/repo-sync.git') : actualGit(cwd, args, ...rest);
+  try {
+    const ahead = newUpdater(); let attemptedBuild = false;
+    ahead.command = async () => { attemptedBuild = true; throw new Error('Unexpected build'); };
+    await assert.rejects(ahead.update(branch), /локальная ветка отличается/i);
+    assert.equal(runGit(checkout, ['rev-parse', 'HEAD']), local);
+    assert.equal(attemptedBuild, false);
+
+    runGit(checkout, ['branch', 'kept-local', local]);
+    runGit(checkout, ['switch', '--detach', advertised]);
+    runGit(checkout, ['branch', '-f', branch, advertised]);
+    runGit(checkout, ['switch', branch]);
+    for (const key of signingKeys) delete process.env[key];
+    for (const configuredSigner of [false, true]) {
+      if (configuredSigner) process.env.CSC_NAME = 'Fixture signer';
+      const updater = newUpdater(); let staging;
+      updater.command = async (file, args) => {
+        if (args[1] === 'run') {
+          assert.equal(args.includes('--config.mac.identity=-'), !configuredSigner);
+          assert.equal(args.includes('--config.mac.hardenedRuntime=false'), !configuredSigner);
+          assert.equal(args.includes('--config.mac.notarize=false'), !configuredSigner);
+          const output = args.find(arg => arg.startsWith('--config.directories.output=')).slice('--config.directories.output='.length);
+          const appFolder = process.arch === 'arm64' ? 'mac-arm64' : 'mac';
+          const builtExecutable = path.join(output, appFolder, 'RepoSync.app', executable);
+          await fs.mkdir(path.dirname(builtExecutable), { recursive: true });
+          await fs.writeFile(builtExecutable, 'fixture update');
+        } else if (file === '/usr/bin/ditto') {
+          staging = args[1];
+          await fs.cp(args[0], staging, { recursive: true });
+        } else if (file === '/usr/bin/codesign') {
+          assert(staging);
+          assert.deepEqual(args, ['--verify', '--deep', '--strict', staging]);
+          assert.equal(await fs.readFile(path.join(staging, executable), 'utf8'), 'fixture update');
+          throw new Error('fixture invalid signature');
+        }
+      };
+      await assert.rejects(updater.update(branch), /fixture invalid signature/);
+      assert.equal(await fs.readFile(path.join(target, executable), 'utf8'), 'installed executable');
+      await assert.rejects(fs.stat(staging), { code: 'ENOENT' });
+    }
+  } finally {
+    gitModule.git = actualGit;
+    for (const [index, key] of signingKeys.entries()) {
+      if (signingEnv[index] === undefined) delete process.env[key]; else process.env[key] = signingEnv[index];
+    }
+  }
 }
 
 (async () => {
@@ -230,10 +317,11 @@ async function checkScopedCancellation(directory) {
     await checkRevisionDetection(root);
     await checkScopedCancellation(root);
     await checkCommandOutput(root);
+    await checkUpdateBuildHandoff(root);
     await fs.writeFile(path.join(root, 'package.json'), JSON.stringify({ ...manifest, name: 'other' }));
     await assert.rejects(updateManifest(root, 'win32'), /исходников RepoSync/);
     await checkInstaller(false);
     await checkInstaller(true);
-    console.log('App update checks passed: Node/npm discovery, Windows paths, platform scripts, identity, locks, backup and rollback. Native apps were not launched.');
+    console.log('App update checks passed: Node/npm discovery, Windows paths, platform scripts, update revision, macOS signature handoff, scoped cancellation, locks, backup and rollback. Native apps were not launched.');
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 })().catch(error => { console.error(error); process.exitCode = 1; });
