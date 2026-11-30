@@ -66,13 +66,14 @@ export function Comparison({ comparison, busy, onBusy, request, selectable = fal
   const [query, setQuery] = useState('');
   const flaggedPaths = useMemo(() => new Set([...conflicts, ...divergences].map(issue => issue.path)), [conflicts, divergences]);
   const visibleEntries = useMemo(() => comparison.entries.filter(entry => (flaggedPaths.has(entry.path) || !filters || !entry.ignoredBy?.includes(filters)) && `${entry.oldPath ?? ''} ${entry.path}`.toLowerCase().includes(query.trim().toLowerCase())), [comparison.entries, filters, query, flaggedPaths]);
+  const shownEntries = useMemo(() => visibleEntries.slice(0, 1000), [visibleEntries]);
   const [preview, setPreview] = useState<CodePreview | null>(null);
   const [selected, setSelected] = useState(''); const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   useEffect(() => {
     const current = ++generation.current; let active = true;
     setPreview(null); setError('');
-    const first = visibleEntries.find(entry => entry.path === selected && !entry.excludedBy) ?? visibleEntries.find(entry => !entry.excludedBy);
+    const first = shownEntries.find(entry => entry.path === selected && !entry.excludedBy) ?? shownEntries.find(entry => !entry.excludedBy);
     setSelected(first?.path ?? '');
     if (!first) { setLoading(false); onBusy(false); return; }
     onBusy(true); setLoading(true);
@@ -85,7 +86,7 @@ export function Comparison({ comparison, busy, onBusy, request, selectable = fal
       finally { if (active) { setLoading(false); onBusy(false); } }
     })(); pending.current = task;
     return () => { active = false; onBusy(false); };
-  }, [comparison.token, visibleEntries, onBusy, pending]);
+  }, [comparison.token, shownEntries, onBusy, pending]);
   async function open(name: string): Promise<void> {
     if (!comparison || loading) return; setSelected(name); setPreview(null); setError(''); setLoading(true); onBusy(true);
     const current = ++generation.current; const previous = pending.current;
@@ -98,15 +99,14 @@ export function Comparison({ comparison, busy, onBusy, request, selectable = fal
     pending.current = task; await task;
   }
   const entries = visibleEntries;
-  const listedPaths = useMemo(() => new Set(entries.map(entry => entry.path)), [entries]);
-  const shownPaths = useMemo(() => new Set(entries.slice(0, 1000).map(entry => entry.path)), [entries]);
+  const shownPaths = useMemo(() => new Set(shownEntries.map(entry => entry.path)), [shownEntries]);
   const alreadyAppliedSet = new Set(alreadyAppliedPaths);
   const conflictByPath = new Map(conflicts.map(conflict => [conflict.path, conflict.message])); const divergenceByPath = new Map(divergences.map(issue => [issue.path, issue.message]));
   const folderEntries = useMemo(() => {
     const result = new Map<string, string[]>();
-    for (const entry of entries.slice(0, 1000).filter(entry => !entry.excludedBy)) { const parts = entry.path.split('/'); parts.pop(); let prefix = ''; for (const part of parts) { prefix += `${part}/`; const paths = result.get(prefix) ?? []; paths.push(entry.path); result.set(prefix, paths); } }
+    for (const entry of shownEntries.filter(entry => !entry.excludedBy)) { const parts = entry.path.split('/'); parts.pop(); let prefix = ''; for (const part of parts) { prefix += `${part}/`; const paths = result.get(prefix) ?? []; paths.push(entry.path); result.set(prefix, paths); } }
     return result;
-  }, [entries]);
+  }, [shownEntries]);
   const selectedSet = useMemo(() => new Set(selectedPaths), [selectedPaths]);
   function togglePath(name: string): void {
     if (!onSelectedPathsChange) return;
@@ -119,13 +119,13 @@ export function Comparison({ comparison, busy, onBusy, request, selectable = fal
       if (!group) { group = { folders: new Set(), files: [] }; groups.set(prefix, group); }
       return group;
     };
-    for (const entry of entries.slice(0, 1000)) {
+    for (const entry of shownEntries) {
       const parts = entry.path.split('/'); parts.pop(); let prefix = '';
       for (const folder of parts) { groupFor(prefix).folders.add(folder); prefix += `${folder}/`; }
       groupFor(prefix).files.push(entry);
     }
     return groups;
-  }, [entries]);
+  }, [shownEntries]);
   const folderCounts = useMemo(() => {
     const counts = new Map<string, number>();
     for (const [folder, paths] of folderEntries) counts.set(folder, paths.reduce((sum, path) => sum + Number(selectedSet.has(path)), 0));
@@ -147,7 +147,7 @@ export function Comparison({ comparison, busy, onBusy, request, selectable = fal
   }
   const codeTable = useMemo(() => preview && <>{preview.details && <Bar>{preview.details}</Bar>}{renderCode(preview)}{preview.source && <details><summary>{preview.sourceLabel ?? 'Исходный путь переименования'}</summary><Bar>{preview.source.details}</Bar>{renderCode(preview.source)}</details>}</>, [preview, sideBySide]);
   return <Panel aria-label="Просмотр изменений"><Bar>
-    <div style={{ display: 'flex', alignItems: 'baseline', gap: 12, flexWrap: 'wrap', justifyContent: 'space-between' }}><h3>Изменения файлов</h3><span style={{ color: 'var(--muted)', fontSize: 12, fontVariantNumeric: 'tabular-nums' }}>Показано: {entries.length} из {comparison.entries.length}{comparison.lineChanges && <> · <span style={{ color: 'var(--success)' }}>+{comparison.lineChanges.added}</span> <span style={{ color: 'var(--danger)' }}>−{comparison.lineChanges.removed}</span> строк</>}</span></div>
+    <div style={{ display: 'flex', alignItems: 'baseline', gap: 12, flexWrap: 'wrap', justifyContent: 'space-between' }}><h3>Изменения файлов</h3><span style={{ color: 'var(--muted)', fontSize: 12, fontVariantNumeric: 'tabular-nums' }}>Показано: {shownEntries.length} из {comparison.entries.length}{comparison.lineChanges && <> · <span style={{ color: 'var(--success)' }}>+{comparison.lineChanges.added}</span> <span style={{ color: 'var(--danger)' }}>−{comparison.lineChanges.removed}</span> строк</>}</span></div>
     <details style={{ marginTop: 10 }}><summary>Настройки просмотра{filters ? ` · активны: ${options.filter(option => filters & option.bit).length}` : ''}</summary>
       <div style={{ display: 'flex', gap: '8px 16px', margin: '12px 0', flexWrap: 'wrap', fontSize: 12 }}>{options.map(option => <label key={option.bit} style={{ display: 'flex', alignItems: 'center', gap: 6 }}><input type="checkbox" checked={!!(filters & option.bit)} disabled={loading || busy} onChange={event => setFilters(previous => event.target.checked ? option.bit === 8 ? 8 : (previous & 7) | option.bit : previous & ~option.bit)} />Не учитывать {option.label} · {comparison.entries.filter(entry => entry.ignoredBy?.includes(option.bit)).length}</label>)}</div>
       {fileFilters}
@@ -157,6 +157,6 @@ export function Comparison({ comparison, busy, onBusy, request, selectable = fal
     {(filters !== 0 || query) && <p role="status">Скрыто просмотром: {comparison.entries.length - entries.length}. Выбор файлов сохранён.</p>}
   </Bar>
     {error && <Bar role="alert">{error}</Bar>}
-    <Workspace><Tree>{selectable && <div style={{ display: 'grid', gap: 6, marginBottom: 10 }}><small>Выбрано: {selectedPaths.length} из {comparison.entries.length}</small><div style={{ display: 'flex', gap: 6 }}><Button disabled={busy || loading} onClick={() => onSelectedPathsChange?.([...new Set([...selectedPaths, ...entries.slice(0, 1000).filter(entry => !entry.excludedBy).map(entry => entry.path)])])}>Выбрать показанные</Button><Button disabled={busy || loading} onClick={() => onSelectedPathsChange?.(selectedPaths.filter(path => !shownPaths.has(path)))}>Снять показанные</Button></div><small>Выбрано вне списка: {selectedPaths.filter(path => !listedPaths.has(path)).length}. Галочка папки включает только показанные доступные файлы.</small></div>}<input disabled={busy} aria-label="Поиск файла в изменениях" placeholder="Найти файл…" value={query} onChange={event => setQuery(event.target.value)} />{tree()}{entries.length === 0 && comparison.entries.length > 0 && <p>Файлы не найдены. Измените поиск или настройки просмотра. Выбранные файлы сохраняются.</p>}{entries.length > 1000 && <p>Показаны первые 1000 файлов. Уточните поиск.</p>}</Tree><Code><Bar style={{ position: 'sticky', top: 0, zIndex: 1 }}><div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}><Icon name="file" /><span style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>{selected || (visibleEntries.length === 0 ? filters && comparison.entries.length ? 'Все различия скрыты фильтром' : 'Изменений нет' : 'Выберите файл')}</span><Switch aria-pressed={!sideBySide} $active={!sideBySide} onClick={() => setSideBySide(false)}>В одном списке</Switch><Switch aria-pressed={sideBySide} $active={sideBySide} onClick={() => setSideBySide(true)}>Рядом</Switch></div>{conflictByPath.has(selected) && <p role="alert">{conflictByPath.get(selected)}</p>}{divergenceByPath.has(selected) && <p role="status">{divergenceByPath.get(selected)} Выбрана входящая версия; локальная будет сохранена в резервной копии.</p>}{loading && <div className="reposync-skeleton" role="status" aria-label="Загрузка содержимого файла" style={{ height: 36, marginTop: 8 }} />}</Bar>{codeTable}</Code></Workspace>
+    <Workspace><Tree>{selectable && <div style={{ display: 'grid', gap: 6, marginBottom: 10 }}><small>Выбрано: {selectedPaths.length} из {comparison.entries.length}</small><div style={{ display: 'flex', gap: 6 }}><Button disabled={busy || loading} onClick={() => onSelectedPathsChange?.([...new Set([...selectedPaths, ...shownEntries.filter(entry => !entry.excludedBy).map(entry => entry.path)])])}>Выбрать показанные</Button><Button disabled={busy || loading} onClick={() => onSelectedPathsChange?.(selectedPaths.filter(path => !shownPaths.has(path)))}>Снять показанные</Button></div><small>Выбрано вне списка: {selectedPaths.filter(path => !shownPaths.has(path)).length}. Галочка папки включает только показанные доступные файлы.</small></div>}<input disabled={busy} aria-label="Поиск файла в изменениях" placeholder="Найти файл…" value={query} onChange={event => setQuery(event.target.value)} />{tree()}{entries.length === 0 && comparison.entries.length > 0 && <p>Файлы не найдены. Измените поиск или настройки просмотра. Выбранные файлы сохраняются.</p>}{entries.length > shownEntries.length && <p>Показаны первые {shownEntries.length} файлов. Уточните поиск.</p>}</Tree><Code><Bar style={{ position: 'sticky', top: 0, zIndex: 1 }}><div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}><Icon name="file" /><span style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>{selected || (visibleEntries.length === 0 ? filters && comparison.entries.length ? 'Все различия скрыты фильтром' : 'Изменений нет' : 'Выберите файл')}</span><Switch aria-pressed={!sideBySide} $active={!sideBySide} onClick={() => setSideBySide(false)}>В одном списке</Switch><Switch aria-pressed={sideBySide} $active={sideBySide} onClick={() => setSideBySide(true)}>Рядом</Switch></div>{conflictByPath.has(selected) && <p role="alert">{conflictByPath.get(selected)}</p>}{divergenceByPath.has(selected) && <p role="status">{divergenceByPath.get(selected)} Выбрана входящая версия; локальная будет сохранена в резервной копии.</p>}{loading && <div className="reposync-skeleton" role="status" aria-label="Загрузка содержимого файла" style={{ height: 36, marginTop: 8 }} />}</Bar>{codeTable}</Code></Workspace>
   </Panel>;
 }

@@ -9,12 +9,14 @@ import type { Analysis, BackupSummary, RestorePreview, Baseline, CodeComparison,
 import { localState, requireLocalReady, git, readTree, readWorkingTree, workingPaths, writeGitGuard, refreshSource, resolveSource, safePath, scopeHash, sha256, validatePath, validateSource, type ResolvedSource, type Tree } from './infra/git';
 import { atomicJSON, parseSettings, SettingsStore } from './infra/settings';
 import { decode, encode, exportArtifacts, loadTransport, MAX_BYTES, newPackageId, parseTransport, splitTransport, object, string, integer } from './transport';
-import { findingLocation, scan, type PrivateFinding } from './security';
+import { checkFindingLimit, findingLocation, scan, type PrivateFinding } from './security';
 
 function scanOutgoing(records: RecordData[], local: boolean): PrivateFinding[] {
-  const current = scan(records.map(record => record.operation === 'RENAME' ? { ...record, operation: 'REPLACE' } : record), local);
+  const current = scan(records, local);
   const bases = records.filter(record => record.mergeBase).map(record => ({ ...record, operation: 'REPLACE' as const, encoding: record.mergeBase!.encoding, payload: record.mergeBase!.payload }));
-  return [...current, ...scan(bases, false).map(finding => ({ ...finding, public: { ...finding.public, id: `base-${finding.public.id}`, reason: `${finding.public.reason} · исходная версия для слияния`, canReplace: false } }))];
+  const baseFindings = scan(bases, false);
+  checkFindingLimit(current.length + baseFindings.length);
+  return [...current, ...baseFindings.map(finding => ({ ...finding, public: { ...finding.public, id: `base-${finding.public.id}`, reason: `${finding.public.reason} · исходная версия для слияния`, canReplace: false } }))];
 }
 export const counts = (records: RecordData[]): Record<Operation, number> => {
   const result = { ADD: 0, MODIFY: 0, DELETE: 0, RENAME: 0, REPLACE: 0 };
@@ -326,37 +328,40 @@ export class Engine {
     const sourceRecords = this.permitted(session.profileId, paths?.length === 0 ? [] : selectRecords(session.transport.records, paths));
     const sourcePaths = new Set(sourceRecords.map(record => record.path));
     const activeSourceFindings = scanOutgoing(sourceRecords, true);
-    const original = [...(session.originalFindings ?? []).filter(finding => !sourcePaths.has(finding.public.path)), ...activeSourceFindings]; session.originalFindings = original;
-    const known = new Set(original.map(finding => finding.public.id));
-    if (redactedIds.some(id => !known.has(id))) throw new Error('Решения проверки устарели. Повторите проверку.');
+    const original = [...(session.originalFindings ?? []).filter(finding => !sourcePaths.has(finding.public.path)), ...activeSourceFindings];
+    const known = new Map(original.map(finding => [finding.public.id, finding.public]));
+    for (const id of redactedIds) {
+      const finding = known.get(id);
+      if (!finding) throw new Error('Решения проверки устарели. Повторите проверку.');
+      if (!finding.canReplace) throw new Error('Это совпадение нельзя заменить. Оставьте значение или исключите файл.');
+    }
     const redactedSet = new Set(redactedIds); const covered = new Set(redactedIds); const groups = new Map<string, PrivateFinding[]>();
     for (const finding of original) { const group = groups.get(finding.public.path) ?? []; group.push(finding); groups.set(finding.public.path, group); }
-    const records = sourceRecords.flatMap(record => {
+    const records = sourceRecords.map(record => {
       const selected = (groups.get(record.path) ?? []).filter(finding => redactedSet.has(finding.public.id));
-      if (!selected.length) return [record];
-      if (selected.some(finding => !finding.value)) throw new Error('Для этого совпадения доступно только исключение файла.');
+      if (!selected.length) return record;
       const text = decode(record).toString('utf8'); const spans = selected.map(finding => ({ start: finding.offset, end: finding.offset + finding.value.length })).sort((a, b) => a.start - b.start);
       const merged: typeof spans = []; for (const span of spans) { const last = merged[merged.length - 1]; if (last && span.start <= last.end) last.end = Math.max(last.end, span.end); else merged.push({ ...span }); }
-      for (const finding of groups.get(record.path) ?? []) if (finding.value && merged.some(span => span.start <= finding.offset && span.end >= finding.offset + finding.value.length)) covered.add(finding.public.id);
+      for (const finding of groups.get(record.path) ?? []) if (finding.public.canReplace && merged.some(span => span.start <= finding.offset && span.end >= finding.offset + finding.value.length)) covered.add(finding.public.id);
       let next = text; for (const span of merged.reverse()) next = next.slice(0, span.start) + next.slice(span.start, span.end).replace(/[^\r\n]/gu, '*') + next.slice(span.end);
-      const bytes = Buffer.from(next); const updated = { ...record, ...encode(bytes), size: bytes.length, afterSha256: sha256(bytes) };
-      if (record.operation !== 'RENAME') return [updated];
-      return [{ path: record.oldPath!, operation: 'DELETE' as const, mode: record.beforeMode!, beforeMode: record.beforeMode, beforeSha256: record.beforeSha256, size: 0, encoding: 'RAW' as const, payload: '' }, { ...updated, operation: 'ADD' as const, oldPath: undefined, beforeMode: undefined, beforeSha256: undefined }];
+      const bytes = Buffer.from(next);
+      return { ...record, ...encode(bytes), size: bytes.length, afterSha256: sha256(bytes) };
     });
     const selected = new Map(records.map(record => [record.path, record]));
     const files = session.transport.files.filter(file => selected.has(file.path)).map(file => { const record = selected.get(file.path)!; return { ...file, size: record.size, sha256: record.afterSha256! }; });
     const transport = parseTransport({ ...session.transport, files, records, targetState: `content:files:${sha256(JSON.stringify(files))}` });
     materialize(transport, session.sourceBytes ?? new Map());
     const { profile } = this.context(session.profileId); const parts = splitTransport(transport, session.maxBytes, profile.transportMode);
-    session.selectedTransport = transport; session.findings = scanOutgoing(records, true);
+    const findings = scanOutgoing(records, true);
     const survivors = new Map<string, PrivateFinding[]>();
     const findingKey = (finding: PrivateFinding): string => JSON.stringify([finding.public.path, finding.public.line, finding.public.reason]);
     for (const finding of original.filter(f => !covered.has(f.public.id))) { const key = findingKey(finding); const group = survivors.get(key) ?? []; group.push(finding); survivors.set(key, group); }
-    for (const found of session.findings) { const prior = survivors.get(findingKey(found))?.shift(); if (prior) found.public.id = prior.public.id; }
+    for (const found of findings) { const prior = survivors.get(findingKey(found))?.shift(); if (prior) found.public.id = prior.public.id; }
     const activeOriginal = original.filter(finding => selected.has(finding.public.path));
-    session.reviewRequired = activeOriginal; session.redactedIds = [...covered];
     await this.store.action(session.profileId, 'Проверка данных');
-    return { findings: session.findings.map(item => item.public), originalFindings: original.map(item => item.public), redactedIds: activeOriginal.filter(f => covered.has(f.public.id)).map(f => f.public.id), parts: parts.length, estimatedBytes: parts.reduce((sum, part) => sum + part.length, 0) };
+    session.originalFindings = original; session.selectedTransport = transport; session.findings = findings;
+    session.reviewRequired = activeOriginal; session.redactedIds = [...covered];
+    return { findings: findings.map(item => item.public), originalFindings: original.map(item => item.public), redactedIds: activeOriginal.filter(f => covered.has(f.public.id)).map(f => f.public.id), parts: parts.length, estimatedBytes: parts.reduce((sum, part) => sum + part.length, 0) };
   }
   async exportPackage(token: string, keep: string[], override: boolean): Promise<string[]> {
     const session = this.session(token);
@@ -624,6 +629,9 @@ export class Engine {
   }
   private async prepareTransport(transport: Transport, target: string, profileId: string, incoming?: ExportSession, selectedRecords: RecordData[] = transport.records, acceptedPaths: string[] = []): Promise<ImportPreview> {
     this.importSession = null;
+    if (!transport.records.length && transport.unavailablePaths?.length) {
+      throw new Error('Нужны вложения для применения пакета. Поместите их рядом с частями .md и откройте пакет снова.');
+    }
     const { profile } = this.context(profileId);
     if (profile.pending) throw new Error('Сначала подтвердите применение созданного пакета или отмените ожидание.');
     const root = await realpath(target);
@@ -1039,10 +1047,12 @@ async function mergeText(root: string, local: Buffer, base: Buffer, incoming: Bu
   try {
     const localPath = path.join(directory, 'local'); const basePath = path.join(directory, 'base'); const incomingPath = path.join(directory, 'incoming');
     await Promise.all([writeFile(localPath, local, { flag: 'wx', mode: 0o600 }), writeFile(basePath, base, { flag: 'wx', mode: 0o600 }), writeFile(incomingPath, incoming, { flag: 'wx', mode: 0o600 })]);
-    const result = await git(root, ['merge-file', '--stdout', '--diff3', '-L', 'Локальная версия', '-L', 'Исходная версия', '-L', 'Входящая версия', localPath, basePath, incomingPath], undefined, 1, 30_000);
-    const markers = /^(?:<<<<<<< Локальная версия|\|\|\|\|\|\|\| Исходная версия|=======|>>>>>>> Входящая версия)$/mu;
-    return markers.test(result.toString('utf8')) ? null : result;
-  } catch (error) { throw new Error(`Не удалось объединить «${name}»: ${error instanceof Error ? error.message : 'ошибка Git'}`); }
+    return await git(root, ['merge-file', '--stdout', localPath, basePath, incomingPath], undefined, undefined, 30_000);
+  } catch (error) {
+    // merge-file returns the number of conflicts, capped at 127.
+    if (error instanceof Error && 'gitExitCode' in error && typeof error.gitExitCode === 'number' && error.gitExitCode >= 1 && error.gitExitCode <= 127) return null;
+    throw new Error(`Не удалось объединить «${name}»: ${error instanceof Error ? error.message : 'ошибка Git'}`);
+  }
   finally { await rm(directory, { recursive: true, force: true }); }
 }
 function filePreview(file: PreparedFile, beforeLabel: string, afterLabel: string): CodePreview {
@@ -1092,7 +1102,28 @@ async function readJournal(directory: string): Promise<Journal> {
   return journal;
 }
 async function restore(directory: string, journal: Journal): Promise<void> {
-  for (const entry of [...journal.entries].reverse().filter(entry => entry.touched)) {
+  const entries = journal.entries.flatMap((entry, index) => {
+    if (!entry.touched) return [];
+    const id = sha256(`${path.basename(directory)}:${index}`).slice(0, 32);
+    const temporary = entry.file === null ? null : path.posix.join(path.posix.dirname(entry.path), `.reposync-rollback-${id}.tmp`);
+    return [{ entry, temporary }];
+  }).reverse();
+  const temporaries = entries.flatMap(({ temporary }) => temporary === null ? [] : [temporary]);
+  const reserved = journal.temporaryFiles.length === temporaries.length && journal.temporaryFiles.every((name, i) => name === temporaries[i]);
+  for (const name of journal.temporaryFiles) await rm(await safePath(journal.target, name), { force: true });
+  if (journal.committed || (!reserved && temporaries.length)) {
+    // Persist ownership before any temporary file can survive an interrupted rollback.
+    if (!reserved) for (const name of temporaries) {
+      try {
+        await lstat(await safePath(journal.target, name));
+        throw new Error('Путь для временного файла отката уже занят.');
+      } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+    }
+    journal.temporaryFiles = temporaries;
+    journal.committed = false;
+    await atomicJSON(await safePath(directory, 'journal.json'), journal);
+  }
+  for (const { entry, temporary } of entries) {
     const filename = await safePath(journal.target, entry.path);
     const current = await optionalRead(filename);
     const currentHash = current === null ? null : sha256(current);
@@ -1100,15 +1131,28 @@ async function restore(directory: string, journal: Journal): Promise<void> {
     if (currentHash === entry.beforeSha256) { if (current !== null && entry.mode !== null) await chmod(filename, entry.mode); continue; }
     if (entry.file === null) await rm(filename, { force: true });
     else {
-      await mkdir(path.dirname(filename), { recursive: true });
+      const currentMode = current === null ? null : (await lstat(filename)).mode & 0o777;
       const bytes = await readFile(await safePath(directory, entry.file));
       if (sha256(bytes) !== entry.beforeSha256) throw new Error(`Резервная копия «${entry.path}» повреждена.`);
-      await writeFile(filename, bytes, { mode: entry.mode ?? 0o644 });
-      await chmod(filename, entry.mode ?? 0o644);
-      if (sha256(await readFile(filename)) !== sha256(bytes)) throw new Error('Восстановленный файл не прошёл проверку целостности.');
+      await mkdir(path.dirname(filename), { recursive: true });
+      const staging = await safePath(journal.target, temporary!);
+      const handle = await open(staging, 'wx', 0o600);
+      try {
+        try {
+          await handle.writeFile(bytes);
+          await handle.chmod(entry.mode ?? 0o644);
+          await handle.sync();
+        } finally { await handle.close(); }
+        await safePath(journal.target, temporary!);
+        const verified = await safePath(journal.target, entry.path);
+        const observed = await optionalRead(verified);
+        const observedMode = observed === null ? null : (await lstat(verified)).mode & 0o777;
+        if (!sameBuffer(observed, current) || observedMode !== currentMode) throw new Error('Файл изменён другим процессом во время отката.');
+        await rename(staging, verified);
+        if (sha256(await readFile(verified)) !== entry.beforeSha256) throw new Error('Восстановленный файл не прошёл проверку целостности.');
+      } finally { await rm(await safePath(journal.target, temporary!), { force: true }); }
     }
   }
-  for (const name of journal.temporaryFiles) await rm(await safePath(journal.target, name), { force: true });
   for (const name of [...journal.createdDirectories].reverse()) {
     try { await rmdir(await safePath(journal.target, name)); }
     catch (error) { if (!['ENOENT', 'ENOTEMPTY'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error; }

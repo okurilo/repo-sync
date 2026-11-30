@@ -149,7 +149,7 @@ export function parseTransport(value: unknown): Transport {
 export async function loadTransport(selection: string | string[]): Promise<Transport> {
   const files = typeof selection === 'string' ? [selection] : selection;
   if (!files.length || files.length > MAX_PARTS || new Set(files).size !== files.length) throw new Error('Выберите неповторяющиеся части одного пакета.');
-  const filename = files[0]!;
+  const filename = files.find(file => !isMarkdownAttachment(file)) ?? files[0]!;
   const selected = files.length > 1 ? files : undefined;
   const firstBytes = await limitedRead(filename);
   if (firstBytes.subarray(0, MERGE_HEADER.length).equals(Buffer.from(MERGE_HEADER))) return loadOpenTransport(filename, firstBytes, selected);
@@ -197,6 +197,9 @@ const OPEN_BODY = '\n\n---\n';
 interface Artifact { name: string; bytes: Buffer }
 const binaryName = (id: string, index: number, name: string): string => `${id}.binary${String(index + 1).padStart(3, '0')}${path.posix.extname(name)}`;
 const baseBinaryName = (id: string, index: number, name: string): string => `${id}.basebinary${String(index + 1).padStart(3, '0')}${path.posix.extname(name)}`;
+function isMarkdownAttachment(filename: string): boolean {
+  return /^[0-9a-f-]{36}\.(?:base)?binary\d{3,}\.md$/i.test(path.basename(filename));
+}
 const COMPACT_HEADER = '# RepoSync transport v6\n\n';
 const MERGE_HEADER = '# RepoSync transport v7\n\n';
 const NATIVE_HEADER = '# RepoSync transport v5\n\n';
@@ -270,7 +273,9 @@ function openPart(bytes: Buffer): { metadata: Record<string, unknown>; body: Buf
 }
 async function loadOpenTransport(filename: string, bytes: Buffer, selected?: string[]): Promise<Transport> {
   const first = openPart(bytes); const id = string(first.metadata.packageId, 36); const parts = new Map<number, Buffer>(); let assembled = 0;
-  const candidates = selected ?? (await readdir(path.dirname(filename))).filter(name => name.startsWith(`${id}.part`) && name.endsWith('.md')).map(name => path.join(path.dirname(filename), name));
+  const directory = path.dirname(filename);
+  const selectedParts = selected?.filter(candidate => candidate === filename || !isMarkdownAttachment(candidate));
+  const candidates = selectedParts && selectedParts.length > 1 ? selectedParts : (await readdir(directory)).filter(name => name.startsWith(`${id}.part`) && name.endsWith('.md')).map(name => path.join(directory, name));
   if (!candidates.includes(filename)) candidates.push(filename);
   for (const candidate of candidates) {
     const part = openPart(candidate === filename ? bytes : await limitedRead(candidate));
@@ -309,9 +314,28 @@ async function loadOpenTransport(filename: string, bytes: Buffer, selected?: str
     // Validate the complete operation set before omitting unavailable attachments.
     if (raw.protocolVersion === 6) parseTransport({ ...raw, records: wireRecords.map(value => ({ ...object(value), encoding: 'RAW', payload: '' })) });
   }
+  const selectedAttachments = selected?.filter(candidate => candidate !== filename && isMarkdownAttachment(candidate));
+  if (selectedAttachments?.length) {
+    // Names only separate candidates from parts. The assembled package must declare each selected attachment.
+    const declared = new Set<string>();
+    for (const [index, value] of wireRecords.entries()) {
+      const record = object(value);
+      const name = string(record.path);
+      if (record.encoding === 'FILE') declared.add(path.resolve(directory, binaryName(id, index, name)));
+      if (raw.protocolVersion === 7 && record.mergeBase !== undefined && object(record.mergeBase).encoding === 'FILE') {
+        declared.add(path.resolve(directory, baseBinaryName(id, index, name)));
+      }
+    }
+    if (selectedAttachments.some(candidate => !declared.has(path.resolve(candidate)))) {
+      throw new Error('Выбрано вложение, которого нет в этом пакете. Выберите части и вложения одного пакета в одной папке.');
+    }
+  }
   if (raw.protocolVersion === 7) {
     if (typeof raw.readable !== 'boolean') throw new Error('Некорректное представление пакета');
-    let offset = boundary + Buffer.byteLength(OPEN_BODY); let binaryBytes = 0; const records: RecordData[] = []; const unavailablePaths: string[] = [];
+    // Validate all operation metadata before skipping records with missing bodies.
+    const descriptors = wireRecords.map(value => ({ ...object(value), encoding: 'RAW', payload: '', mergeBase: undefined }));
+    const { files } = parseTransport({ ...raw, records: descriptors });
+    let offset = boundary + Buffer.byteLength(OPEN_BODY); let binaryBytes = 0; const records: RecordData[] = []; const unavailablePaths = new Set<string>();
     for (let index = 0; index < wireRecords.length; index++) {
       const record = object(wireRecords[index]); const name = string(record.path); let after: Buffer;
       if (record.encoding === 'FILE') {
@@ -320,7 +344,7 @@ async function loadOpenTransport(filename: string, bytes: Buffer, selected?: str
         try { after = await limitedRead(path.join(path.dirname(filename), attachment), size); }
         catch (error) {
           if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'ENOENT') throw error;
-          unavailablePaths.push(name); after = Buffer.alloc(0);
+          unavailablePaths.add(name); after = Buffer.alloc(0);
         }
         if (after.length && (sha256(after) !== record.afterSha256 || after.includes(0) === false && Buffer.from(after.toString('utf8')).equals(after))) throw new Error('Бинарное вложение повреждено.');
       } else {
@@ -329,13 +353,19 @@ async function loadOpenTransport(filename: string, bytes: Buffer, selected?: str
         after = document.subarray(offset, offset + size); offset += size;
         if (after.length !== size || (raw.readable && document[offset++] !== 10) || !Buffer.from(after.toString('utf8')).equals(after) || after.includes(0)) throw new Error('Текст пакета повреждён.');
       }
+      if (!unavailablePaths.has(name) && record.operation !== 'DELETE' && (after.length !== record.size || sha256(after) !== record.afterSha256)) throw new Error('Результат не соответствует контрольной сумме пакета.');
       let mergeBase: RecordData['mergeBase'];
       if (record.mergeBase !== undefined) {
         const base = object(record.mergeBase); let bytes: Buffer;
         if (base.encoding === 'FILE') {
           const attachment = string(base.payload); const size = integer(base.size, 0, MAX_BYTES); binaryBytes += size;
           if (binaryBytes + document.length > MAX_BYTES) throw new Error('Пакет превышает 512 МБ');
-          bytes = await limitedRead(path.join(path.dirname(filename), attachment), size);
+          try { bytes = await limitedRead(path.join(path.dirname(filename), attachment), size); }
+          catch (error) {
+            if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'ENOENT') throw error;
+            unavailablePaths.add(name);
+            continue;
+          }
           if (sha256(bytes) !== base.sha256) throw new Error('Исходное бинарное вложение повреждено.');
         } else {
           const size = integer(base.size, 0, MAX_BYTES);
@@ -346,13 +376,12 @@ async function loadOpenTransport(filename: string, bytes: Buffer, selected?: str
         const encoded = encode(bytes);
         mergeBase = { size: bytes.length, sha256: string(base.sha256), mode: integer(base.mode, 0o644, 0o755), encoding: encoded.encoding === 'RAW' ? 'RAW' : 'BASE64', payload: encoded.payload };
       }
-      if (unavailablePaths.includes(name)) continue;
-      if (record.operation !== 'DELETE' && (after.length !== record.size || sha256(after) !== record.afterSha256)) throw new Error('Результат не соответствует контрольной сумме пакета.');
+      if (unavailablePaths.has(name)) continue;
       records.push({ ...record, ...encode(after), ...(mergeBase ? { mergeBase } : {}) } as unknown as RecordData);
     }
     if (offset !== document.length) throw new Error('Пакет содержит лишние данные.');
-    const transport = parseTransport({ ...raw, records });
-    return unavailablePaths.length ? { ...transport, unavailablePaths, files: transport.files.filter(file => !unavailablePaths.includes(file.path)), records: transport.records.filter(record => !unavailablePaths.includes(record.path)) } : transport;
+    const transport = parseTransport({ ...raw, files: files.filter(file => !unavailablePaths.has(file.path)), records });
+    return unavailablePaths.size ? { ...transport, unavailablePaths: [...unavailablePaths] } : transport;
   }
   if (raw.protocolVersion === 3 || Number(raw.protocolVersion) >= 4) {
     if (typeof raw.readable !== 'boolean') throw new Error('Некорректное представление пакета');

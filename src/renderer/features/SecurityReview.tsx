@@ -6,7 +6,7 @@ import { Button, Muted, Row } from '../ui/components';
 interface Props {
   analysis: Analysis; kept: string[]; decide: (ids: string[], choice: 'keep' | 'mask' | 'undecided') => void;
   selectedPaths: string[]; togglePath: (path: string, included: boolean) => void;
-  redactedIds: string[]; open: (finding: Finding) => void; busy: boolean;
+  redactedIds: string[]; automaticMaskIds: string[]; open: (finding: Finding) => void; busy: boolean;
 }
 interface FileNode { folders: Map<string, FileNode>; paths: string[] }
 
@@ -17,12 +17,13 @@ const PathButton = styled('button')<{ $active: boolean }>(({ $active }) => ({ fl
 const FileToggle = styled('label')({ display: 'flex', alignItems: 'center', justifyContent: 'center', width: 32, minWidth: 32, minHeight: 32, cursor: 'pointer', '& input': { margin: 0 } });
 const Finding = styled('article')({ padding: '14px 0', borderTop: '1px solid var(--line)', '& pre': { padding: 12, background: 'var(--input)', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', lineHeight: 1.6, margin: '10px 0' } });
 
-export function SecurityReview({ analysis, kept, decide, selectedPaths, togglePath, redactedIds, open, busy }: Props): React.JSX.Element {
+export function SecurityReview({ analysis, kept, decide, selectedPaths, togglePath, redactedIds, automaticMaskIds, open, busy }: Props): React.JSX.Element {
   const [query, setQuery] = useState('');
   const [onlyUndecided, setOnlyUndecided] = useState(false);
   const [selectedPath, setSelectedPath] = useState(() => analysis.findings.find(item => selectedPaths.includes(item.path))?.path ?? selectedPaths[0] ?? analysis.entries[0]?.path ?? '');
   const [limit, setLimit] = useState(1000);
   const selected = new Set(selectedPaths); const keptSet = new Set(kept); const maskedSet = new Set(redactedIds);
+  const coveredSet = new Set(automaticMaskIds);
   const findingsByPath = useMemo(() => {
     const map = new Map<string, Finding[]>();
     for (const finding of analysis.findings) { const group = map.get(finding.path) ?? []; group.push(finding); map.set(finding.path, group); }
@@ -36,7 +37,8 @@ export function SecurityReview({ analysis, kept, decide, selectedPaths, togglePa
   const visibleEntries = analysis.entries.filter(entry => {
     const items = findingsByPath.get(entry.path) ?? [];
     const matches = !term || `${entry.path} ${items.map(item => `${item.reason} ${item.preview} ${item.context?.before ?? ''} ${item.context?.after ?? ''}`).join(' ')}`.toLocaleLowerCase().includes(term);
-    return entry.path === selectedPath || (matches && (!onlyUndecided || (unresolvedByPath.get(entry.path) ?? 0) > 0));
+    const needsDecision = selected.has(entry.path) && !entry.excludedBy && (unresolvedByPath.get(entry.path) ?? 0) > 0;
+    return entry.path === selectedPath || (matches && (!onlyUndecided || needsDecision));
   });
   const treeEntries = visibleEntries.slice(0, limit);
   if (visibleEntries.slice(limit).some(entry => entry.path === selectedPath)) {
@@ -48,7 +50,7 @@ export function SecurityReview({ analysis, kept, decide, selectedPaths, togglePa
   const isIncluded = selected.has(selectedPath) && !selectedEntry?.excludedBy;
   const unresolved = selectedFindings.filter(item => !keptSet.has(item.id) && !maskedSet.has(item.id));
   const replaceable = unresolved.filter(item => item.canReplace);
-  const totalUndecided = analysis.findings.filter(item => selected.has(item.path) && !keptSet.has(item.id) && !maskedSet.has(item.id)).length;
+  const undecidedPaths = analysis.entries.filter(entry => selected.has(entry.path) && !entry.excludedBy && (unresolvedByPath.get(entry.path) ?? 0) > 0).map(entry => entry.path);
 
   const tree = useMemo(() => {
     const root: FileNode = { folders: new Map(), paths: [] };
@@ -71,7 +73,7 @@ export function SecurityReview({ analysis, kept, decide, selectedPaths, togglePa
       {files.map(path => {
         const entry = entryByPath.get(path)!; const items = findingsByPath.get(path) ?? [];
         const pending = unresolvedByPath.get(path) ?? 0; const included = selected.has(path) && !entry.excludedBy;
-        const status = entry.excludedBy ? `Исключено правилом ${entry.excludedBy}` : !included ? 'Исключён' : pending ? `Нужно решение · ${pending}` : items.length ? 'Проверен' : 'Без совпадений';
+        const status = entry.excludedBy ? `Исключено правилом ${entry.excludedBy}` : !included ? 'Исключён' : pending ? `Нужно решение · ${pending}` : items.length ? 'Решения приняты' : 'Без совпадений';
         return <Row key={path} style={{ gap: 4, flexWrap: 'nowrap', alignItems: 'start' }}>
           <FileToggle><input aria-label={`${included ? 'Исключить' : 'Включить'} файл ${path}`} type="checkbox" checked={included} disabled={busy || !!entry.excludedBy} onChange={event => togglePath(path, event.target.checked)} /></FileToggle>
           <div style={{ minWidth: 0, flex: 1 }}>
@@ -91,9 +93,9 @@ export function SecurityReview({ analysis, kept, decide, selectedPaths, togglePa
     }
   }
   function nextUndecided(): void {
-    const paths = analysis.entries.filter(entry => selected.has(entry.path) && !entry.excludedBy && (unresolvedByPath.get(entry.path) ?? 0) > 0).map(entry => entry.path);
-    if (!paths.length) return;
-    const index = paths.indexOf(selectedPath); setSelectedPath(paths[(index + 1 + paths.length) % paths.length]!);
+    if (!undecidedPaths.length) return;
+    const index = undecidedPaths.indexOf(selectedPath);
+    setSelectedPath(undecidedPaths[(index + 1) % undecidedPaths.length]!);
   }
 
   return <div style={{ marginTop: 24, minWidth: 0 }}>
@@ -114,22 +116,25 @@ export function SecurityReview({ analysis, kept, decide, selectedPaths, togglePa
             {selectedFindings[0] && <Button disabled={busy} onClick={() => open(selectedFindings[0]!)}>Показать файл</Button>}
           </Row>
           <Row style={{ margin: '16px 0', gap: 8 }}>
-            <Button disabled={busy || !unresolved.length || !isIncluded} onClick={() => decideFile('keep')}>Принять файл · {unresolved.length}</Button>
+            <Button disabled={busy || !unresolved.length || !isIncluded} onClick={() => decideFile('keep')}>Оставить значения · {unresolved.length}</Button>
             <Button disabled={busy || !replaceable.length || !isIncluded} onClick={() => decideFile('mask')}>Заменить нерешённые на * · {replaceable.length}</Button>
             <Button disabled={busy || !!selectedEntry.excludedBy} onClick={() => togglePath(selectedPath, !isIncluded)}>{isIncluded ? 'Исключить файл' : 'Вернуть файл'}</Button>
-            <Button disabled={busy || !totalUndecided} onClick={nextUndecided}>Следующий нерешённый</Button>
+            <Button disabled={busy || !undecidedPaths.some(path => path !== selectedPath)} onClick={nextUndecided}>Следующий файл на проверку</Button>
           </Row>
+          {isIncluded && selectedEntry.operation === 'RENAME' && selectedFindings.length > 0 && <Muted>Переименование переносится целиком. Оставьте значения или исключите файл.</Muted>}
           {selectedFindings.length ? selectedFindings.map(finding => {
             const masked = maskedSet.has(finding.id); const retained = keptSet.has(finding.id); const context = finding.context;
+            const covered = coveredSet.has(finding.id);
             return <Finding key={finding.id}>
               <Row style={{ justifyContent: 'space-between', alignItems: 'start' }}><div><strong>{finding.reason}</strong><small style={{ display: 'block' }}>Строка {finding.line} · {finding.severity === 'block' ? 'Данные доступа' : 'Персональные данные'}</small></div>
-                <label style={{ minWidth: 210 }}>В выгрузке<select aria-label={`Решение: ${selectedPath}, строка ${finding.line}, ${finding.reason}`} disabled={busy || !isIncluded} value={masked ? 'mask' : retained ? 'keep' : 'undecided'} onChange={event => decide([finding.id], event.target.value as 'keep' | 'mask' | 'undecided')}><option value="undecided">Не решено</option><option value="keep">Оставить значение</option>{finding.canReplace && <option value="mask">Заменить на *</option>}</select></label>
+                <label style={{ minWidth: 210 }}>В выгрузке<select aria-label={`Решение: ${selectedPath}, строка ${finding.line}, ${finding.reason}`} disabled={busy || !isIncluded || covered} value={masked ? 'mask' : retained ? 'keep' : 'undecided'} onChange={event => decide([finding.id], event.target.value as 'keep' | 'mask' | 'undecided')}><option value="undecided">Не решено</option><option value="keep">Оставить значение</option>{finding.canReplace && <option value="mask">{covered ? 'Перекрыто другой заменой' : 'Заменить на *'}</option>}</select></label>
               </Row>
               <pre><code>{context ? <>{context.before}<mark style={{ color: isIncluded ? 'var(--warning)' : 'var(--muted)', background: 'var(--raised)' }}>{context.match}</mark>{context.after}</> : finding.preview}</code></pre>
               {masked && <small>В выгрузке: <code>{(context?.match ?? finding.preview).replace(/[^\r\n]/gu, '*')}</code> · исходник без изменений</small>}
+              {covered && <small style={{ display: 'block', marginTop: 8 }}>Чтобы изменить решение, сначала отмените перекрывающую замену.</small>}
               {!isIncluded && <small style={{ display: 'block', marginTop: 8 }}>Файл пропущен. Решение сохранено и восстановится при возврате файла.</small>}
             </Finding>;
-          }) : <p>{isIncluded ? 'Совпадений не найдено. Автоматическая проверка может пропустить чувствительные данные; проверьте содержимое файла.' : 'Файл исключён из пакета и не сканировался.'}</p>}
+          }) : <p>{isIncluded ? 'Совпадений не найдено. Автоматическая проверка может пропустить чувствительные данные; проверьте содержимое файла.' : 'Этот файл исключён из пакета.'}</p>}
         </>}
       </Details>
     </Workspace>

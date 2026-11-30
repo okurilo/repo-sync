@@ -67,7 +67,13 @@ export async function git(cwd: string, args: string[], input?: Buffer, allowedFa
     child.on('close', code => {
       clearTimeout(timer); signal?.removeEventListener('abort', abort);
       runningGit.delete(stop);
-      if (!failed) code === 0 || code === allowedFailureCode ? resolve(Buffer.concat(chunks)) : reject(new Error(`Git завершился с кодом ${code}. Проверьте адрес репозитория, ветку и авторизацию в системных Git-инструментах.`));
+      if (failed) return;
+      if (code === 0 || code === allowedFailureCode) {
+        resolve(Buffer.concat(chunks));
+      } else {
+        const error = new Error(`Git завершился с кодом ${code}. Проверьте адрес репозитория, ветку и авторизацию в системных Git-инструментах.`);
+        reject(code === null ? error : Object.assign(error, { gitExitCode: code }));
+      }
     });
     child.stdin.on('error', () => { /* процесс может закрыть stdin раньше */ });
     child.stdin.end(input);
